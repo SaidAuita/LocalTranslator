@@ -8,6 +8,8 @@
   <img src="https://img.shields.io/badge/Model-Meta%20NLLB--200%201.3B%20INT8-orange" alt="NLLB" />
   <img src="https://img.shields.io/badge/LLM-LM%20Studio%20API-red" alt="LM Studio" />
   <img src="https://img.shields.io/badge/OCR-Vision%20LLM%20Snippet-teal" alt="Vision OCR" />
+  <img src="https://img.shields.io/badge/Voice-Faster--Whisper%20AI-blue" alt="Voice Input" />
+  <img src="https://img.shields.io/badge/Version-v1.4.3-brightgreen" alt="Version" />
   <img src="https://img.shields.io/badge/License-MIT-brightgreen" alt="License" />
 </p>
 
@@ -20,7 +22,7 @@
 <a name="english"></a>
 # English
 
-**Local Translator** is a fast, 100% private, and feature-rich desktop translation tool for Windows in the spirit of the classic *QTranslate*. It seamlessly pairs high-speed offline neural machine translation (**Meta NLLB-200 1.3B INT8** via **CTranslate2**) with any local Large Language Models and Vision-Language models running in **LM Studio**.
+**Local Translator** is a fast, 100% private, and feature-rich desktop translation tool for Windows in the spirit of the classic *QTranslate*. It seamlessly pairs high-speed offline neural machine translation (**Meta NLLB-200 1.3B INT8** via **CTranslate2**), smartphone-style offline **Voice Input** (**Faster-Whisper** Large-v3-Turbo / Small / Base), and any local Large Language Models and Vision-Language models from **LM Studio** or **Ollama** (including models moved to other drives).
 
 ## 📸 Screenshots
 
@@ -46,11 +48,15 @@
 * Accelerated by **CTranslate2** with NVIDIA CUDA (GPU) or optimized CPU INT8 execution.
 * Near-instant translation with typical latencies of **30–80 ms** on modern GPUs.
 
-### 2. 🤖 Local LLMs: LM Studio & Ollama Integration (with Auto-Discovery)
-* **Model Auto-Discovery**: Automatically scans and lists all downloaded models from LM Studio (`~/.lmstudio/models`) and Ollama with their exact disk size (GB).
-* **Headless Background Auto-Start**: If LM Studio or Ollama is offline, Local Translator automatically launches the server and loads the selected model into memory (`lms load`) without needing to open heavy Electron interfaces.
-* **Reasoning Models Support**: Built-in intelligent filtration for modern thinking models (Qwen 3, Gemma 4, DeepSeek-R1) stripping `<think>...</think>` internal blocks to ensure clean, instant translation output.
-* Compatible with standard OpenAI API endpoints (`http://127.0.0.1:1234/v1` and `http://127.0.0.1:11434/v1`).
+### 2. 🎤 Smartphone-Style Offline Voice Input (Faster-Whisper AI, `Ctrl+Shift+M`)
+* **Speak and Translate Instantly**: Dictate into any microphone via native Windows WASAPI (`PyQt6.QtMultimedia` with automatic resampling for any mic) — zero external audio drivers required.
+* **Smartphone Experience**: Live streaming text preview while you speak, real-time volume level meter, **automatic stop on speech pause (~1.8 s)**, anti-hallucination filter, and automatic translation upon completion.
+* **3 Offline Whisper Models (1-Click Download)**: Choose between **Large-v3 Turbo** (~809 MB, flagship accuracy & speed), **Small** (~465 MB), or **Base** (~145 MB). Automatically uses CUDA + cuDNN 9 when installed, or seamlessly falls back to fast multi-threaded **CPU INT8** with zero crashes on any laptop.
+
+### 3. 🤖 Local LLMs: LM Studio, Direct CUDA `llama-server` & Ollama (Multi-Drive Auto-Discovery)
+* **Multi-Drive Model Discovery**: Automatically reads custom moved model folders from `~/.lmstudio/settings.json` (`downloadsFolder`), `OLLAMA_MODELS` (env & Windows Registry), and scans all drives (`C:`–`Z:`) for NLLB, Whisper, LM Studio, and Ollama models.
+* **Headless Auto-Start & Direct `llama-server` Fallback**: Automatically starts LM Studio / Ollama servers in the background, or launches `.gguf` models directly via CUDA `llama-server` (with `mmproj` Vision support) even if the LM Studio GUI app was moved or uninstalled.
+* **Smart VRAM Management**: Proactively frees ComfyUI VRAM (`:8188`/`:8189`), enforces strictly 1 LLM in VRAM, disables wasted `<think>` reasoning chains (`LLAMA_ARG_REASONING=off`), and auto-unloads VRAM when idle.
 
 ### 3. ⚖️ Side-by-Side Dual Model Comparison (2 Models)
 * Translates text with both **NLLB-200** and **LM Studio** simultaneously.
@@ -99,6 +105,7 @@
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd> | **Layout + Translate** | Converts layout of selected text and opens translation popup |
 | <kbd>Ctrl</kbd> + <kbd>R</kbd> | **Toggle Layout in UI** | Toggles layout of source text in main window or popup |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> | **Screen Snippet OCR** | Dims screen, captures selected rectangle, extracts text via Vision LLM & translates |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd> | **Voice Input (Mic)** | Starts/stops offline Whisper voice dictation with live preview & auto-translate |
 | <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | **Translate** | Triggers translation in the main window |
 | <kbd>Esc</kbd> | **Dismiss / Cancel** | Closes popup, settings dialog, or cancels screen snipping |
 
@@ -126,11 +133,9 @@ Local Translator automatically detects and connects to your locally installed AI
 
 ## 🚀 Quick Start
 
-### Option A: Run Pre-Built Portable Executable (Recommended)
-1. Download **[LocalTranslator-v1.2.0-windows-x64.zip](https://github.com/SaidAuita/LocalTranslator/releases/latest)** from the latest GitHub Release.
-2. Extract the archive into any folder on your PC.
-3. Run `LocalTranslator.exe`.
-4. If the NLLB model is not yet downloaded, click the **Download 1.3B Model** banner in the UI (downloads ~1.38 GB directly with pause/resume support).
+### Option A: One-Click Windows Setup Installer or Portable ZIP (Recommended)
+1. Download **[LocalTranslator-Setup-v1.4.3.exe](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (graphical Windows installer, no admin rights needed, choose any drive for AI models) **or** the Portable ZIP **[LocalTranslator-v1.4.3-windows-x64.zip](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (~228 MB).
+2. Launch `LocalTranslator` — the built-in **Quick Setup Wizard (`🪄`)** automatically discovers existing models on any drive or lets you download NLLB 1.3B and Whisper Voice models in 1 click.
 
 ### Option B: Run from Python Source
 
@@ -186,7 +191,7 @@ Or run `build_exe.bat`. The output will be generated in `dist/LocalTranslator/Lo
 <a name="русский"></a>
 # Русский
 
-**Local Translator** — быстрый, полностью автономный и конфиденциальный десктопный переводчик для Windows в стиле легендарного *QTranslate*. Сочетает сверхбыструю локальную нейросеть (**Meta NLLB-200 1.3B INT8** на движке **CTranslate2**) и любые большие языковые и мультимодальные модели, запущенные в **LM Studio**.
+**Local Translator** — быстрый, полностью автономный и конфиденциальный десктопный переводчик для Windows в стиле легендарного *QTranslate*. Сочетает сверхбыструю локальную нейросеть (**Meta NLLB-200 1.3B INT8** на движке **CTranslate2**), офлайн **голосовой ввод с микрофона «как на смартфоне»** (**Faster-Whisper** Large-v3-Turbo / Small / Base) и любые локальные LLM и Vision-модели из **LM Studio** или **Ollama** (включая модели, перенесённые на другие диски).
 
 ## 📸 Скриншоты
 
@@ -212,11 +217,15 @@ Or run `build_exe.bat`. The output will be generated in `dist/LocalTranslator/Lo
 * Аппаратное ускорение **CTranslate2** через NVIDIA CUDA (RTX / GTX) или оптимизированный CPU INT8.
 * Время отклика: всего **30–80 мс** на современных видеокартах.
 
-### 2. 🤖 Локальные LLM: Интеграция с LM Studio и Ollama (Автоопределение моделей)
-* **Автоопределение моделей**: Автоматическое сканирование каталога моделей LM Studio (`~/.lmstudio/models`) и сервиса Ollama с отображением размера каждой модели в гигабайтах (GB).
-* **Умный Headless-автозапуск**: Если LM Studio или Ollama выключены, переводчик автоматически поднимает консольный сервер и загружает выбранную модель в память (`lms load`) в фоновом режиме без необходимости открывать тяжелое графическое окно приложения.
-* **Поддержка Reasoning-моделей**: Автоматическая очистка блоков размышлений `<think>...</think>` для моделей нового поколения (Qwen 3, Gemma 4, DeepSeek-R1) — в результат попадает только чистый перевод.
-* Совместимость с любыми OpenAI-совместимыми эндпоинтами (`http://127.0.0.1:1234/v1` и `http://127.0.0.1:11434/v1`).
+### 2. 🎤 Офлайн голосовой ввод с микрофона «как в телефоне» (Faster-Whisper AI, `Ctrl+Shift+M`)
+* **Диктовка и автоперевод в 1 клик**: Захват с любого микрофона через нативный Windows WASAPI (`PyQt6.QtMultimedia` с авто-ресемплингом) — внешние аудиодрайверы не требуются.
+* **Механика смартфона**: Живой потоковый показ распознаваемого текста прямо во время речи, индикатор уровня громкости, **автоматическая остановка при паузе (~1.8 сек тишины)**, фильтр галлюцинаций и мгновенный перевод результата.
+* **3 локальные модели Whisper (загрузка в 1 клик)**: **Large-v3 Turbo** (~809 МБ — максимальная точность и скорость), **Small** (~465 МБ) или **Base** (~145 МБ). Автоматически использует CUDA + cuDNN 9 при наличии или безопасно переключается на быстрый многопоточный **CPU INT8** на любом ноутбуке.
+
+### 3. 🤖 Локальные LLM: LM Studio, прямой CUDA `llama-server` и Ollama (автопоиск на всех дисках)
+* **Автопоиск перенесённых моделей**: Читает кастомную папку из `~/.lmstudio/settings.json` (`downloadsFolder`), переменную `OLLAMA_MODELS` из окружения и реестра Windows, а также сканирует все диски (`C:`–`Z:`) для моделей NLLB, Whisper, LM Studio и Ollama.
+* **Умный автозапуск и прямой `llama-server`**: Запускает сервер LM Studio или Ollama в фоне, либо напрямую поднимает `.gguf`-модель (с поддержкой `mmproj` для OCR) через CUDA `llama-server` даже без открытого/установленного GUI LM Studio.
+* **Контроль видеопамяти (VRAM)**: Автоматически освобождает кэш ComfyUI (`:8188`/`:8189`), держит строго одну LLM в VRAM, отключает лишние размышления (`LLAMA_ARG_REASONING=off`) и выгружает модели по таймеру простоя.
 
 ### 3. ⚖️ Сравнение двух моделей Side-by-Side (2 Models)
 * Одновременный параллельный перевод текста в **NLLB 1.3B** и **LM Studio**.
@@ -262,6 +271,7 @@ Or run `build_exe.bat`. The output will be generated in `dist/LocalTranslator/Lo
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd> | **Раскладка + Перевод** | Меняет раскладку выделенного текста и открывает окно перевода |
 | <kbd>Ctrl</kbd> + <kbd>R</kbd> | **Смена раскладки в UI** | Меняет раскладку текста в поле оригинала (в окне или попапе) |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> | **Скриншот OCR** | Затемняет экран, делает снимок выделенной области, распознает текст через Vision LLM и переводит |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd> | **Голосовой ввод** | Запускает/останавливает офлайн-диктовку с микрофона (Whisper AI) с живым текстом и автопереводом |
 | <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | **Перевести** | Запускает перевод в основном окне |
 | <kbd>Esc</kbd> | **Закрыть / Отмена** | Закрывает всплывающее окно или отменяет выделение фрагмента экрана |
 
@@ -289,11 +299,9 @@ Local Translator автоматически определяет и управл
 
 ## 🚀 Быстрый старт
 
-### Вариант A: Готовый исполняемый файл .EXE (Рекомендуется)
-1. Скачайте архив **[LocalTranslator-v1.2.0-windows-x64.zip](https://github.com/SaidAuita/LocalTranslator/releases/latest)** из раздела [Releases](https://github.com/SaidAuita/LocalTranslator/releases).
-2. Распакуйте архив в любую папку на вашем компьютере.
-3. Запустите `LocalTranslator.exe`.
-4. При первом запуске нажмите кнопку загрузки модели NLLB 1.3B (~1.38 ГБ) прямо в окне приложения (скачивается в 1 клик с поддержкой докачки).
+### Вариант A: Графический установщик Setup или портативный архив (Рекомендуется)
+1. Скачайте **[LocalTranslator-Setup-v1.4.3.exe](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (установщик для Windows без прав администратора, с выбором любого диска для моделей, ярлыками и деинсталлятором) **или** портативный архив **[LocalTranslator-v1.4.3-windows-x64.zip](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (~228 МБ).
+2. Запустите `LocalTranslator` — встроенный **Мастер настройки (`🪄`)** сам найдёт модели на всех дисках или скачает NLLB 1.3B и модель распознавания речи Whisper в 1 клик.
 
 ### Вариант B: Запуск из исходного кода Python
 

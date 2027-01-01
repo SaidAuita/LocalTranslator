@@ -1,5 +1,4 @@
 # -*- mode: python ; coding: utf-8 -*-
-import sys
 import os
 from PyInstaller.utils.hooks import collect_all, collect_data_files
 
@@ -8,6 +7,11 @@ block_cipher = None
 datas = []
 binaries = []
 hiddenimports = [
+    'PyQt6.QtMultimedia',
+    'numpy',
+    'faster_whisper',
+    'onnxruntime',
+    'onnxruntime.capi._pybind_state',
     'pynput.keyboard._win32',
     'pynput.mouse._win32',
     'win32clipboard',
@@ -30,6 +34,7 @@ hiddenimports = [
     'app.hotkey_service',
     'app.local_models',
     'app.layout_converter',
+    'app.speech_recognizer',
 ]
 
 # Collect ctranslate2 package and DLLs
@@ -40,6 +45,21 @@ try:
     hiddenimports += c2_hidden
 except Exception as e:
     print(f"Warning collecting ctranslate2: {e}")
+
+# Collect faster_whisper Silero VAD ONNX assets
+try:
+    datas += collect_data_files('faster_whisper')
+except Exception as e:
+    print(f"Warning collecting faster_whisper data: {e}")
+
+# Collect onnxruntime binaries (for fast Silero VAD speech segmentation)
+try:
+    ort_datas, ort_binaries, ort_hidden = collect_all('onnxruntime')
+    datas += ort_datas
+    binaries += ort_binaries
+    hiddenimports += ort_hidden
+except Exception as e:
+    print(f"Warning collecting onnxruntime: {e}")
 
 # Collect tokenizers data
 try:
@@ -57,9 +77,9 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        'torch', 'tensorflow', 'tensorboard', 'keras',
-        'scipy', 'sklearn', 'cv2', 'PIL', 'matplotlib',
-        'IPython', 'notebook', 'tkinter', 'pytest'
+        'av', 'torch', 'tensorflow', 'tensorboard', 'keras',
+        'scipy', 'sklearn', 'skimage', 'bitsandbytes', 'numba', 'llvmlite', 'sympy',
+        'cv2', 'PIL', 'matplotlib', 'IPython', 'notebook', 'tkinter', 'pytest'
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
@@ -67,17 +87,15 @@ a = Analysis(
     noarchive=False,
 )
 
-# Filter out heavy unneeded libraries (torch, etc.) from binaries and datas
+# Filter out heavy unneeded CUDA/Torch libraries while keeping ctranslate2, onnxruntime, and QtMultimedia
 filtered_binaries = []
 for b in a.binaries:
     b_dest = b[0].lower()
     b_src = b[1].lower() if len(b) > 1 and b[1] else ""
-    # Never filter ctranslate2 binaries (e.g. ctranslate2.dll, cudnn64_9.dll, libiomp5md.dll)
-    if "ctranslate2" in b_dest or "ctranslate2" in b_src:
+    if any(keep in b_dest or keep in b_src for keep in ('ctranslate2', 'onnxruntime', 'qt6multimedia', 'multimedia')):
         filtered_binaries.append(b)
         continue
-    # Filter out heavy torch CUDA runtime libraries (~3 GB)
-    if any(k in b_dest or k in b_src for k in ['torch', 'c10', 'cublas', 'nvrtc', 'torchaudio', 'torchvision']) or ('cudnn' in b_dest or 'cudnn' in b_src):
+    if any(k in b_dest or k in b_src for k in ('torch', 'c10', 'cublas', 'nvrtc', 'torchaudio', 'torchvision', 'cudnn')):
         continue
     filtered_binaries.append(b)
 a.binaries = filtered_binaries
@@ -86,7 +104,7 @@ filtered_datas = []
 for d in a.datas:
     d_dest = d[0].lower()
     d_src = d[1].lower() if len(d) > 1 and d[1] else ""
-    if any(k in d_dest or k in d_src for k in ['torch', 'torchaudio', 'torchvision']):
+    if any(k in d_dest or k in d_src for k in ('torch', 'torchaudio', 'torchvision')):
         continue
     filtered_datas.append(d)
 a.datas = filtered_datas

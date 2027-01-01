@@ -11,7 +11,6 @@ from pynput.keyboard import Controller, Key
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
 
-# Configure Win32 prototypes once for 64-bit and 32-bit safety
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
@@ -32,6 +31,9 @@ user32.GetClipboardData.argtypes = [wintypes.UINT]
 
 user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
 user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+
+user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+user32.GetClipboardSequenceNumber.argtypes = []
 
 kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
 kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
@@ -112,8 +114,7 @@ def qt_to_pynput(qt_str: str) -> str:
 
 
 def get_clipboard_text() -> str:
-    """Read plain text from Windows clipboard safely."""
-    # 1. Try Qt Clipboard if called on the GUI thread
+    """Read plain Unicode text from Windows clipboard safely."""
     try:
         app = QApplication.instance()
         if app and QThread.currentThread() == app.thread():
@@ -125,7 +126,6 @@ def get_clipboard_text() -> str:
     except Exception:
         pass
 
-    # 2. Native Win32 API with retry loop
     try:
         opened = False
         for _ in range(10):
@@ -146,8 +146,10 @@ def get_clipboard_text() -> str:
             ptr = kernel32.GlobalLock(handle)
             if not ptr:
                 return ""
-            text = ctypes.c_wchar_p(ptr).value or ""
-            kernel32.GlobalUnlock(handle)
+            try:
+                text = ctypes.c_wchar_p(ptr).value or ""
+            finally:
+                kernel32.GlobalUnlock(handle)
             return text
         finally:
             user32.CloseClipboard()
@@ -157,11 +159,10 @@ def get_clipboard_text() -> str:
 
 
 def set_clipboard_text(text: str) -> bool:
-    """Set plain text into Windows clipboard safely and reliably."""
+    """Set plain Unicode text into Windows clipboard safely and reliably."""
     if text is None:
         text = ""
 
-    # 1. Try Qt Clipboard if called on the GUI thread
     try:
         app = QApplication.instance()
         if app and QThread.currentThread() == app.thread():
@@ -172,7 +173,6 @@ def set_clipboard_text(text: str) -> bool:
     except Exception:
         pass
 
-    # 2. Native Win32 API with proper 64-bit memory management and retry loop
     try:
         encoded = text.encode("utf-16le") + b"\x00\x00"
         opened = False
@@ -203,17 +203,19 @@ def set_clipboard_text(text: str) -> bool:
 
 class HotkeyService(QObject):
     # Signals sent to Qt Main Thread
-    translate_requested = pyqtSignal(str)        # text to translate in popup
-    replace_requested = pyqtSignal(str)          # text to translate & replace
-    ocr_requested = pyqtSignal()                 # trigger screen snippet OCR
-    layout_switch_requested = pyqtSignal(str)    # Punto Switcher: switch layout in-place
-    layout_translate_requested = pyqtSignal(str) # switch layout & translate in popup
+    translate_requested = pyqtSignal(str)         # text to translate in popup
+    replace_requested = pyqtSignal(str)           # text to translate & replace
+    ocr_requested = pyqtSignal()                  # trigger screen snippet OCR
+    layout_switch_requested = pyqtSignal(str)     # Punto Switcher: switch layout in-place
+    layout_translate_requested = pyqtSignal(str)  # switch layout & translate in popup
+    voice_requested = pyqtSignal()                # toggle microphone dictation
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.keyboard_controller = Controller()
         self.listener: keyboard.GlobalHotKeys = None
         self.is_running = False
+        self._copy_lock = threading.Lock()
 
     def start(
         self,
@@ -221,47 +223,28 @@ class HotkeyService(QObject):
         hotkey_replace="<ctrl>+<shift>+q",
         hotkey_ocr="<ctrl>+<shift>+s",
         hotkey_layout="<pause>",
-        hotkey_layout_translate="<ctrl>+<shift>+r"
+        hotkey_layout_translate="<ctrl>+<shift>+r",
+        hotkey_voice="<ctrl>+<shift>+m",
     ):
         if self.is_running:
             self.stop()
 
         hotkeys_dict = {}
 
-        if hotkey_translate:
-            try:
-                keyboard.HotKey.parse(hotkey_translate)
-                hotkeys_dict[hotkey_translate] = self._on_hotkey_translate
-            except Exception as e:
-                print(f"[Hotkey] Некорректная комбинация для перевода '{hotkey_translate}': {e}")
+        def _reg(hk: str, cb, label: str):
+            if hk:
+                try:
+                    keyboard.HotKey.parse(hk)
+                    hotkeys_dict[hk] = cb
+                except Exception as e:
+                    print(f"[Hotkey] Некорректная комбинация для {label} '{hk}': {e}")
 
-        if hotkey_replace:
-            try:
-                keyboard.HotKey.parse(hotkey_replace)
-                hotkeys_dict[hotkey_replace] = self._on_hotkey_replace
-            except Exception as e:
-                print(f"[Hotkey] Некорректная комбинация для замены '{hotkey_replace}': {e}")
-
-        if hotkey_ocr:
-            try:
-                keyboard.HotKey.parse(hotkey_ocr)
-                hotkeys_dict[hotkey_ocr] = self._on_hotkey_ocr
-            except Exception as e:
-                print(f"[Hotkey] Некорректная комбинация для OCR '{hotkey_ocr}': {e}")
-
-        if hotkey_layout:
-            try:
-                keyboard.HotKey.parse(hotkey_layout)
-                hotkeys_dict[hotkey_layout] = self._on_hotkey_layout
-            except Exception as e:
-                print(f"[Hotkey] Некорректная комбинация для смены раскладки '{hotkey_layout}': {e}")
-
-        if hotkey_layout_translate:
-            try:
-                keyboard.HotKey.parse(hotkey_layout_translate)
-                hotkeys_dict[hotkey_layout_translate] = self._on_hotkey_layout_translate
-            except Exception as e:
-                print(f"[Hotkey] Некорректная комбинация для перевода со сменой раскладки '{hotkey_layout_translate}': {e}")
+        _reg(hotkey_translate, self._on_hotkey_translate, "перевода")
+        _reg(hotkey_replace, self._on_hotkey_replace, "замены")
+        _reg(hotkey_ocr, self._on_hotkey_ocr, "OCR")
+        _reg(hotkey_layout, self._on_hotkey_layout, "смены раскладки")
+        _reg(hotkey_layout_translate, self._on_hotkey_layout_translate, "перевода со сменой раскладки")
+        _reg(hotkey_voice, self._on_hotkey_voice, "голосового ввода")
 
         if not hotkeys_dict:
             print("[Hotkey] Нет активных горячих клавиш для регистрации.")
@@ -283,23 +266,34 @@ class HotkeyService(QObject):
         hotkey_replace: str = "<ctrl>+<shift>+q",
         hotkey_ocr: str = "<ctrl>+<shift>+s",
         hotkey_layout: str = "<pause>",
-        hotkey_layout_translate: str = "<ctrl>+<shift>+r"
+        hotkey_layout_translate: str = "<ctrl>+<shift>+r",
+        hotkey_voice: str = "<ctrl>+<shift>+m",
     ):
         """Update hotkey configuration at runtime without application restart."""
         self.stop()
         if enabled:
-            self.start(hotkey_translate, hotkey_replace, hotkey_ocr, hotkey_layout, hotkey_layout_translate)
+            self.start(
+                hotkey_translate,
+                hotkey_replace,
+                hotkey_ocr,
+                hotkey_layout,
+                hotkey_layout_translate,
+                hotkey_voice,
+            )
         else:
             print("[Hotkey] Глобальные хоткеи отключены.")
 
     def _on_hotkey_ocr(self):
         self.ocr_requested.emit()
 
+    def _on_hotkey_voice(self):
+        self.voice_requested.emit()
+
     def _on_hotkey_layout(self):
         threading.Thread(target=self._worker_layout, daemon=True).start()
 
     def _worker_layout(self):
-        text = self._copy_selection()
+        text = self._copy_selection(allow_select_all_fallback=True)
         if text:
             self.layout_switch_requested.emit(text)
 
@@ -307,7 +301,7 @@ class HotkeyService(QObject):
         threading.Thread(target=self._worker_layout_translate, daemon=True).start()
 
     def _worker_layout_translate(self):
-        text = self._copy_selection()
+        text = self._copy_selection(allow_select_all_fallback=False)
         if text:
             self.layout_translate_requested.emit(text)
 
@@ -320,36 +314,59 @@ class HotkeyService(QObject):
             self.listener = None
         self.is_running = False
 
-    def _copy_selection(self) -> str:
-        """Simulate Ctrl+C and read grabbed text from clipboard."""
-        old_clipboard = get_clipboard_text()
+    def _release_modifiers(self):
+        for k in (Key.shift, Key.alt, Key.ctrl):
+            try:
+                self.keyboard_controller.release(k)
+            except Exception:
+                pass
 
-        # Release any stuck modifiers and press Ctrl+C
-        time.sleep(0.05)
+    def _simulate_ctrl_key(self, char_key: str):
         self.keyboard_controller.press(Key.ctrl)
-        self.keyboard_controller.press('c')
-        time.sleep(0.02)
-        self.keyboard_controller.release('c')
+        self.keyboard_controller.press(char_key)
+        time.sleep(0.025)
+        self.keyboard_controller.release(char_key)
         self.keyboard_controller.release(Key.ctrl)
 
-        # Wait up to 300ms for clipboard to update
-        new_text = ""
-        for _ in range(15):
-            time.sleep(0.02)
-            cur = get_clipboard_text()
-            if cur and cur != old_clipboard:
-                new_text = cur
-                break
-            elif cur:
-                new_text = cur
+    def _copy_selection(self, allow_select_all_fallback: bool = False) -> str:
+        """
+        Simulate Ctrl+C and read grabbed text from clipboard reliably using
+        Win32 clipboard sequence tracking so stale clipboard data is never mistaken for selection.
+        """
+        with self._copy_lock:
+            seq_before = user32.GetClipboardSequenceNumber()
+            time.sleep(0.06)
+            self._release_modifiers()
+            self._simulate_ctrl_key("c")
 
-        return new_text.strip()
+            grabbed = ""
+            for _ in range(12):
+                time.sleep(0.02)
+                if user32.GetClipboardSequenceNumber() != seq_before:
+                    grabbed = get_clipboard_text()
+                    if grabbed:
+                        break
+
+            # Punto Switcher style fallback (Ctrl+A -> Ctrl+C) only when explicitly requested (Pause key)
+            if not grabbed and allow_select_all_fallback:
+                seq_before2 = user32.GetClipboardSequenceNumber()
+                self._simulate_ctrl_key("a")
+                time.sleep(0.03)
+                self._simulate_ctrl_key("c")
+                for _ in range(12):
+                    time.sleep(0.02)
+                    if user32.GetClipboardSequenceNumber() != seq_before2:
+                        grabbed = get_clipboard_text()
+                        if grabbed:
+                            break
+
+            return grabbed.strip() if grabbed else ""
 
     def _on_hotkey_translate(self):
         threading.Thread(target=self._worker_translate, daemon=True).start()
 
     def _worker_translate(self):
-        text = self._copy_selection()
+        text = self._copy_selection(allow_select_all_fallback=False)
         if text:
             self.translate_requested.emit(text)
 
@@ -357,7 +374,7 @@ class HotkeyService(QObject):
         threading.Thread(target=self._worker_replace, daemon=True).start()
 
     def _worker_replace(self):
-        text = self._copy_selection()
+        text = self._copy_selection(allow_select_all_fallback=False)
         if text:
             self.replace_requested.emit(text)
 
@@ -367,8 +384,4 @@ class HotkeyService(QObject):
             return
         set_clipboard_text(text)
         time.sleep(0.05)
-        self.keyboard_controller.press(Key.ctrl)
-        self.keyboard_controller.press('v')
-        time.sleep(0.02)
-        self.keyboard_controller.release('v')
-        self.keyboard_controller.release(Key.ctrl)
+        self._simulate_ctrl_key("v")

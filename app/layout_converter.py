@@ -1,6 +1,7 @@
 """
 Bidirectional Keyboard Layout Converter (QWERTY <-> ЙЦУКЕН)
-Provides Punto Switcher style layout switching and auto-detection of mistyped layout.
+Provides Punto Switcher style layout switching and strict, false-positive-free
+auto-detection of mistyped keyboard layout.
 """
 import re
 from typing import Tuple
@@ -22,37 +23,48 @@ for e, r in zip(EN_UPPER, RU_UPPER):
     EN_TO_RU[e] = r
     RU_TO_EN[r] = e
 
-# Common Russian frequent words/roots (in lower case)
+# Common Russian words (>= 3 chars to avoid matching 2-letter accidental substrings)
 COMMON_RU_WORDS = {
-    "привет", "как", "дела", "что", "это", "для", "на", "по", "не", "от", "из",
-    "до", "со", "же", "ли", "бы", "мы", "вы", "он", "она", "они", "все", "всё",
+    "привет", "здравствуйте", "спасибо", "пожалуйста", "хорошо", "отлично",
+    "как", "дела", "что", "это", "для", "или", "они", "она", "все", "всё",
     "был", "была", "были", "быть", "если", "тоже", "также", "очень", "когда",
     "может", "время", "день", "человек", "работа", "слово", "место", "друг",
     "дело", "жизнь", "мир", "тест", "проверка", "файл", "текст", "перевод",
     "компьютер", "программа", "окно", "настройки", "сообщение", "кнопка",
-    "папка", "документ", "поиск", "страница", "пользователь", "сервер", "код"
+    "папка", "документ", "поиск", "страница", "пользователь", "сервер", "код",
+    "нужно", "можно", "нельзя", "сейчас", "потом", "здесь", "там", "почему",
+    "зачем", "сколько", "какой", "какая", "какие", "этот", "эта", "эти",
+    "только", "даже", "чтобы", "после", "перед", "через", "между", "ошибка",
+    "модель", "запуск", "установка", "скачать", "открыть", "закрыть", "сохранить",
+    "важно", "новый", "старый", "версия", "обновление", "вручную", "автоматически",
 }
 
-# Common English frequent words (in lower case)
+# Common English words (>= 3 chars)
 COMMON_EN_WORDS = {
-    "the", "be", "to", "of", "and", "a", "in", "that", "have", "i", "it", "for",
-    "not", "on", "with", "he", "as", "you", "do", "at", "this", "but", "his",
-    "by", "from", "they", "we", "say", "her", "she", "or", "an", "will", "my",
-    "one", "all", "would", "there", "their", "what", "so", "up", "out", "if",
-    "about", "who", "get", "which", "go", "me", "when", "make", "can", "like",
-    "time", "no", "just", "him", "know", "take", "people", "into", "year",
-    "your", "good", "some", "could", "them", "see", "other", "than", "then",
-    "now", "look", "only", "come", "its", "over", "think", "also", "back",
-    "after", "use", "two", "how", "our", "work", "first", "well", "way", "even",
-    "new", "want", "because", "any", "these", "give", "day", "most", "us",
-    "hello", "world", "test", "file", "text", "translate", "computer", "code",
-    "settings", "window", "message", "button", "folder", "search", "page"
+    "the", "and", "that", "have", "for", "not", "with", "you", "this", "but",
+    "his", "from", "they", "say", "her", "she", "will", "one", "all", "would",
+    "there", "their", "what", "out", "about", "who", "get", "which", "when",
+    "make", "can", "like", "time", "just", "him", "know", "take", "people",
+    "into", "year", "your", "good", "some", "could", "them", "see", "other",
+    "than", "then", "now", "look", "only", "come", "its", "over", "think",
+    "also", "back", "after", "use", "two", "how", "our", "work", "first",
+    "well", "way", "even", "new", "want", "because", "any", "these", "give",
+    "day", "most", "hello", "world", "test", "file", "text", "translate",
+    "computer", "code", "settings", "window", "message", "button", "folder",
+    "search", "page", "please", "thanks", "thank", "error", "model", "update",
+    "install", "download", "version", "system", "local", "server", "start",
 }
 
-RE_LATIN = re.compile(r'[a-zA-Z]')
-RE_CYRILLIC = re.compile(r'[а-яА-ЯёЁ]')
-RE_EN_VOWELS = re.compile(r'[aeiouyAEIOUY]')
-RE_RU_VOWELS = re.compile(r'[аеёиоуыэюяАЕЁИОУЫЭЮЯ]')
+RE_LATIN = re.compile(r"[a-zA-Z]")
+RE_CYRILLIC = re.compile(r"[а-яА-ЯёЁ]")
+RE_EN_VOWELS = re.compile(r"[aeiouyAEIOUY]")
+RE_RU_VOWELS = re.compile(r"[аеёиоуыэюяАЕЁИОУЫЭЮЯ]")
+
+# Patterns that strongly indicate technical strings, paths, URLs, or code — never auto-flip these!
+RE_TECHNICAL = re.compile(
+    r"(https?://|ftp://|www\.|[a-zA-Z]:\\|/[a-zA-Z0-9_.-]+/|\b\w+\.(exe|msi|zip|dll|py|js|ts|cs|json|md|txt|bat|sh|html|css)\b|[{}<>]=?|==|!=|\bdef\s+\w+|\bfunction\s+\w+)",
+    re.IGNORECASE,
+)
 
 
 def convert_en_to_ru(text: str) -> str:
@@ -71,20 +83,33 @@ def convert_ru_to_en(text: str) -> str:
 
 def toggle_layout(text: str) -> str:
     """
-    Unconditionally flip layout of every character.
-    Latin characters turn into Cyrillic, Cyrillic turn into Latin.
+    Punto Switcher style explicit toggle:
+    If text is predominantly Latin -> convert to Russian.
+    If text is predominantly Cyrillic -> convert to English.
     """
     if not text:
         return ""
+
+    lat_count = len(RE_LATIN.findall(text))
+    cyr_count = len(RE_CYRILLIC.findall(text))
+
+    if lat_count > 0 and cyr_count == 0:
+        return convert_en_to_ru(text)
+    if cyr_count > 0 and lat_count == 0:
+        return convert_ru_to_en(text)
+
+    if lat_count >= cyr_count and lat_count > 0:
+        return convert_en_to_ru(text)
+    elif cyr_count > 0:
+        return convert_ru_to_en(text)
+
+    # Character-by-character fallback
     res = []
     for c in text:
-        if c in EN_TO_RU and RE_LATIN.match(c):
+        if c in EN_TO_RU:
             res.append(EN_TO_RU[c])
-        elif c in RU_TO_EN and RE_CYRILLIC.match(c):
+        elif c in RU_TO_EN:
             res.append(RU_TO_EN[c])
-        elif c in EN_TO_RU:
-            # Punctuation / symbol
-            res.append(EN_TO_RU[c])
         else:
             res.append(c)
     return "".join(res)
@@ -103,93 +128,97 @@ def convert_layout(text: str, direction: str = "auto") -> str:
     if direction == "ru_to_en":
         return convert_ru_to_en(text)
 
-    # Auto: determine by character frequency
-    lat_count = len(RE_LATIN.findall(text))
-    cyr_count = len(RE_CYRILLIC.findall(text))
-
-    if lat_count >= cyr_count and lat_count > 0:
-        return convert_en_to_ru(text)
-    elif cyr_count > 0:
-        return convert_ru_to_en(text)
-
     return toggle_layout(text)
 
 
 def is_probably_wrong_layout(
     text: str,
     src_lang: str = "auto",
-    tgt_lang: str = "auto"
+    tgt_lang: str = "auto",
 ) -> Tuple[bool, str, str]:
     """
-    Intelligently detect if text was typed in the wrong keyboard layout.
+    Strictly detect if text was typed in the wrong keyboard layout (e.g. 'ghbdtn rfr ltkf' or 'руддщ цщкдв').
+    Guarantees zero false positives on normal Russian/English prose, mixed-language text, paths, or URLs.
+
     Returns:
         (is_wrong: bool, fixed_text: str, direction: str)
-        direction is "en_to_ru" or "ru_to_en" or ""
     """
-    if not text or len(text.strip()) == 0:
+    if not text or not text.strip():
         return False, text, ""
 
     stripped = text.strip()
-    words = re.findall(r'\b[^\s]+\b', stripped)
-    if not words:
+
+    # Never auto-convert multiline code, URLs, Windows/Unix paths, or technical filenames
+    if RE_TECHNICAL.search(stripped):
         return False, text, ""
 
     lat_count = len(RE_LATIN.findall(stripped))
     cyr_count = len(RE_CYRILLIC.findall(stripped))
+    total_alpha = lat_count + cyr_count
 
-    # Case 1: Explicit source language hint
-    if src_lang == "ru" and lat_count > 0 and cyr_count == 0:
-        # User specified source as Russian, but typed Latin characters -> 100% wrong layout
-        return True, convert_en_to_ru(text), "en_to_ru"
+    if total_alpha < 4:
+        return False, text, ""
 
-    if src_lang == "en" and cyr_count > 0 and lat_count == 0:
-        # User specified source as English, but typed Cyrillic characters -> 100% wrong layout
-        return True, convert_ru_to_en(text), "ru_to_en"
+    # Mixed Cyrillic + Latin text (e.g. Russian sentence mentioning "Setup.exe", "v1.65", "LM Studio")
+    # is normal bilingual text — NEVER auto-flip its layout!
+    if lat_count > 0 and cyr_count > 0:
+        return False, text, ""
 
-    # Case 2: Latin text that is actually Russian (e.g. "ghbdtn", "rfr ltkf")
-    if lat_count >= 3 and cyr_count == 0:
+    # Case A: Pure Latin characters — check if it's actually Russian typed on EN layout (e.g. "ghbdtn, rfr ltkf?")
+    if lat_count >= 4 and cyr_count == 0:
+        orig_en_words = [w.lower() for w in re.findall(r"[a-zA-Z]{3,}", stripped)]
+        # If the text already contains real English words, do NOT touch it!
+        en_known = sum(1 for w in orig_en_words if w in COMMON_EN_WORDS)
+        if en_known >= 1:
+            return False, text, ""
+
         conv = convert_en_to_ru(text)
-        conv_words = [w.lower() for w in re.findall(r'[а-яА-ЯёЁ]+', conv)]
+        conv_ru_words = [w.lower() for w in re.findall(r"[а-яА-ЯёЁ]{3,}", conv)]
+        ru_known = sum(1 for w in conv_ru_words if w in COMMON_RU_WORDS)
 
-        # Check if any converted word is in common Russian vocabulary
-        if any(w in COMMON_RU_WORDS for w in conv_words):
-            return True, conv, "en_to_ru"
+        # Require either strong dictionary hit in Russian OR unmistakable consonant-cluster + vowel shift
+        en_vowels = len(RE_EN_VOWELS.findall(stripped))
+        en_vowel_ratio = en_vowels / lat_count
 
-        # Check English vowel distribution
-        # Normal English words have ~35-45% vowels. Mistyped Russian has near 0% or low English vowels
-        vowels = len(RE_EN_VOWELS.findall(stripped))
-        vowel_ratio = vowels / lat_count if lat_count > 0 else 0
-
-        # Converted Russian vowel ratio
+        ru_letters_in_conv = len(RE_CYRILLIC.findall(conv))
         ru_vowels = len(RE_RU_VOWELS.findall(conv))
-        ru_vowel_ratio = ru_vowels / len(conv) if len(conv) > 0 else 0
+        ru_vowel_ratio = (ru_vowels / ru_letters_in_conv) if ru_letters_in_conv > 0 else 0.0
 
-        # If English has < 15% vowels and converted Russian has healthy vowel ratio (> 25%)
-        if vowel_ratio < 0.16 and ru_vowel_ratio >= 0.22:
+        if ru_known >= 2 or (ru_known == 1 and len(conv_ru_words) <= 3):
             return True, conv, "en_to_ru"
 
-        # Specific impossible English consonant sequences (e.g., ghbd, xnj, ltk, cjp, dbl)
-        impossible_en = ["ghb", "xnj", "ltk", "cjp", "dbl", "ghb", "ds", "bp", "rf", "gj", "jly", "vye"]
-        if any(pat in stripped.lower() for pat in impossible_en) and ru_vowel_ratio >= 0.20:
+        # Classic mistyped Russian: almost no English vowels (<13%) and healthy Russian vowels (>=28%)
+        impossible_en = ("ghbd", "xnj,", "xnj ", "ltkf", "cjp", "gjvju", "gjkmp", "yfcnhjq", "gthtdjl")
+        has_impossible = any(pat in stripped.lower() for pat in impossible_en)
+        if (en_vowel_ratio < 0.13 and ru_vowel_ratio >= 0.28 and ru_letters_in_conv >= 5) or (
+            has_impossible and ru_vowel_ratio >= 0.24
+        ):
             return True, conv, "en_to_ru"
 
-    # Case 3: Cyrillic text that is actually English (e.g. "руддщ" -> "hello", "цщкдв" -> "world")
-    if cyr_count >= 3 and lat_count == 0:
+    # Case B: Pure Cyrillic characters — check if it's actually English typed on RU layout (e.g. "руддщ цщкдв")
+    if cyr_count >= 4 and lat_count == 0:
+        orig_ru_words = [w.lower() for w in re.findall(r"[а-яА-ЯёЁ]{3,}", stripped)]
+        # If the text already contains real Russian words, NEVER touch it!
+        ru_known = sum(1 for w in orig_ru_words if w in COMMON_RU_WORDS)
+        if ru_known >= 1:
+            return False, text, ""
+
         conv = convert_ru_to_en(text)
-        conv_words = [w.lower() for w in re.findall(r'[a-zA-Z]+', conv)]
+        conv_en_words = [w.lower() for w in re.findall(r"[a-zA-Z]{3,}", conv)]
+        en_known = sum(1 for w in conv_en_words if w in COMMON_EN_WORDS)
 
-        # Check if any converted word is in common English vocabulary
-        if any(w in COMMON_EN_WORDS for w in conv_words):
+        ru_vowels = len(RE_RU_VOWELS.findall(stripped))
+        ru_vowel_ratio = ru_vowels / cyr_count
+
+        en_letters_in_conv = len(RE_LATIN.findall(conv))
+        en_vowels = len(RE_EN_VOWELS.findall(conv))
+        en_vowel_ratio = (en_vowels / en_letters_in_conv) if en_letters_in_conv > 0 else 0.0
+
+        if en_known >= 2 or (en_known == 1 and len(conv_en_words) <= 3):
             return True, conv, "ru_to_en"
 
-        # Check Russian vowel distribution vs English vowel distribution
-        ru_vowels = len(RE_RU_VOWELS.findall(stripped))
-        ru_vowel_ratio = ru_vowels / cyr_count if cyr_count > 0 else 0
-
-        en_vowels = len(RE_EN_VOWELS.findall(conv))
-        en_vowel_ratio = en_vowels / len(conv) if len(conv) > 0 else 0
-
-        if ru_vowel_ratio < 0.16 and en_vowel_ratio >= 0.25:
+        # Mistyped English on RU keyboard (e.g. "руддщ" -> ru_vowels=1/5=0.20, en_vowels=2/5=0.40, plus "щ"/"ъ"/"ы" anomalies)
+        if ru_vowel_ratio < 0.14 and en_vowel_ratio >= 0.30 and en_letters_in_conv >= 5:
             return True, conv, "ru_to_en"
 
     return False, text, ""

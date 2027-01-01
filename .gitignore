@@ -18,9 +18,14 @@ ENV/
 # Large Model Weights (Downloaded locally, ~1.38 GB)
 models/
 
-# PyInstaller Build & Dist artifacts
+# PyInstaller & Installer Build / Dist artifacts
 build/
 dist/
+installer/bin/
+installer/obj/
+installer/publish/
+installer/payload.zip
+LocalTranslator-Setup-*.exe
 *.spec.bak
 *.zip
 
