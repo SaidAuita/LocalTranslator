@@ -7,7 +7,7 @@ from typing import Dict, Any, List, Optional
 
 from app.languages_data import LANGUAGES, get_nllb_code, get_language_info, get_display_name
 
-APP_VERSION = "1.4.3"
+APP_VERSION = "1.4.4"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "engine": "compare",  # "nllb" | "lmstudio" | "compare"
@@ -26,6 +26,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_start_local_server": True,
     "vram_timeout_minutes": 15,  # 0 = never auto-unload, >0 = unload LLM/STT after N min idle
     "stt_model_size": "turbo",  # "turbo" (~809MB) | "small" (~465MB) | "base" (~145MB)
+    "stt_device": "auto",  # "auto" (GPU if free VRAM >= threshold + cuDNN 9, else CPU) | "cpu" | "cuda"
+    "stt_min_free_vram_mb": 2500,  # minimum free VRAM (MB) required for Whisper auto-GPU
     "stt_mic_device": "",  # "" = system default microphone
     "stt_auto_stop_silence": True,  # stop automatically on pause like smartphone voice input
     "stt_silence_seconds": 1.8,

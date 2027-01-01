@@ -703,6 +703,39 @@ class SettingsDialog(QDialog):
         self.voice_status_lbl = QLabel("", self)
         v_layout.addWidget(self.voice_status_lbl)
 
+        h_vdev = QHBoxLayout()
+        self.voice_dev_lbl = QLabel(tr("settings_voice_device"), self)
+        h_vdev.addWidget(self.voice_dev_lbl)
+        self.voice_dev_combo = QComboBox(self)
+        self.voice_dev_combo.setMinimumHeight(34)
+        self.voice_dev_combo.addItem(tr("settings_voice_dev_auto"), "auto")
+        self.voice_dev_combo.addItem(tr("settings_voice_dev_cpu"), "cpu")
+        self.voice_dev_combo.addItem(tr("settings_voice_dev_cuda"), "cuda")
+        vd_idx = self.voice_dev_combo.findData(config.get("stt_device", "auto"))
+        if vd_idx >= 0:
+            self.voice_dev_combo.setCurrentIndex(vd_idx)
+        h_vdev.addWidget(self.voice_dev_combo, 1)
+        v_layout.addLayout(h_vdev)
+
+        h_vvram = QHBoxLayout()
+        self.voice_vram_lbl = QLabel(tr("settings_voice_vram_min"), self)
+        h_vvram.addWidget(self.voice_vram_lbl)
+        self.voice_vram_combo = QComboBox(self)
+        self.voice_vram_combo.setMinimumHeight(34)
+        self.voice_vram_combo.addItem("≥ 1.5 ГБ (1536 МБ)", 1536)
+        self.voice_vram_combo.addItem("≥ 2.5 ГБ (Рекомендуется)", 2500)
+        self.voice_vram_combo.addItem("≥ 4.0 ГБ (4096 МБ)", 4096)
+        self.voice_vram_combo.addItem("≥ 6.0 ГБ (6144 МБ)", 6144)
+        vv_idx = self.voice_vram_combo.findData(int(config.get("stt_min_free_vram_mb", 2500) or 2500))
+        self.voice_vram_combo.setCurrentIndex(vv_idx if vv_idx >= 0 else 1)
+        h_vvram.addWidget(self.voice_vram_combo, 1)
+        v_layout.addLayout(h_vvram)
+
+        self.voice_vram_combo.setEnabled(self.voice_dev_combo.currentData() == "auto")
+        self.voice_dev_combo.currentIndexChanged.connect(
+            lambda: self.voice_vram_combo.setEnabled(self.voice_dev_combo.currentData() == "auto")
+        )
+
         self.voice_autostop_cb = QCheckBox(tr("settings_voice_autostop"), self)
         self.voice_autostop_cb.setChecked(config.get("stt_auto_stop_silence", True))
         v_layout.addWidget(self.voice_autostop_cb)
@@ -1083,13 +1116,19 @@ class SettingsDialog(QDialog):
 
         # Voice
         old_stt = config.get("stt_model_size", "turbo")
+        old_stt_dev = config.get("stt_device", "auto")
+        old_stt_vram = int(config.get("stt_min_free_vram_mb", 2500) or 2500)
         new_stt = self.voice_model_combo.currentData() or "turbo"
+        new_stt_dev = self.voice_dev_combo.currentData() or "auto"
+        new_stt_vram = int(self.voice_vram_combo.currentData() or 2500)
         config.set("stt_model_size", new_stt)
+        config.set("stt_device", new_stt_dev)
+        config.set("stt_min_free_vram_mb", new_stt_vram)
         config.set("stt_mic_device", self.mic_combo.currentData() or "")
         config.set("stt_auto_stop_silence", self.voice_autostop_cb.isChecked())
         config.set("stt_live_preview", self.voice_live_cb.isChecked())
         config.set("stt_auto_translate", self.voice_autotran_cb.isChecked())
-        if old_stt != new_stt or old_mdir != mdir:
+        if old_stt != new_stt or old_stt_dev != new_stt_dev or old_stt_vram != new_stt_vram or old_mdir != mdir:
             speech_engine.unload_model()
 
         # NLLB & Proxy

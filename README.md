@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/LLM-LM%20Studio%20API-red" alt="LM Studio" />
   <img src="https://img.shields.io/badge/OCR-Vision%20LLM%20Snippet-teal" alt="Vision OCR" />
   <img src="https://img.shields.io/badge/Voice-Faster--Whisper%20AI-blue" alt="Voice Input" />
-  <img src="https://img.shields.io/badge/Version-v1.4.3-brightgreen" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v1.4.4-brightgreen" alt="Version" />
   <img src="https://img.shields.io/badge/License-MIT-brightgreen" alt="License" />
 </p>
 
@@ -134,7 +134,7 @@ Local Translator automatically detects and connects to your locally installed AI
 ## 🚀 Quick Start
 
 ### Option A: One-Click Windows Setup Installer or Portable ZIP (Recommended)
-1. Download **[LocalTranslator-Setup-v1.4.3.exe](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (graphical Windows installer, no admin rights needed, choose any drive for AI models) **or** the Portable ZIP **[LocalTranslator-v1.4.3-windows-x64.zip](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (~228 MB).
+1. Download **[LocalTranslator-Setup-v1.4.4.exe](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (graphical Windows installer, no admin rights needed, choose any drive for AI models) **or** the Portable ZIP **[LocalTranslator-v1.4.4-windows-x64.zip](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (~228 MB).
 2. Launch `LocalTranslator` — the built-in **Quick Setup Wizard (`🪄`)** automatically discovers existing models on any drive or lets you download NLLB 1.3B and Whisper Voice models in 1 click.
 
 ### Option B: Run from Python Source
@@ -300,7 +300,7 @@ Local Translator автоматически определяет и управл
 ## 🚀 Быстрый старт
 
 ### Вариант A: Графический установщик Setup или портативный архив (Рекомендуется)
-1. Скачайте **[LocalTranslator-Setup-v1.4.3.exe](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (установщик для Windows без прав администратора, с выбором любого диска для моделей, ярлыками и деинсталлятором) **или** портативный архив **[LocalTranslator-v1.4.3-windows-x64.zip](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (~228 МБ).
+1. Скачайте **[LocalTranslator-Setup-v1.4.4.exe](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (установщик для Windows без прав администратора, с выбором любого диска для моделей, ярлыками и деинсталлятором) **или** портативный архив **[LocalTranslator-v1.4.4-windows-x64.zip](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (~228 МБ).
 2. Запустите `LocalTranslator` — встроенный **Мастер настройки (`🪄`)** сам найдёт модели на всех дисках или скачает NLLB 1.3B и модель распознавания речи Whisper в 1 клик.
 
 ### Вариант B: Запуск из исходного кода Python

@@ -1,6 +1,6 @@
 # Project Status: Local Translator (Translate)
 
-**Current Version:** 1.4.3  
+**Current Version:** 1.4.4  
 **Last Updated:** 2027-01-01  
 **Stack:** Python 3.10+, PyQt6 + QtMultimedia (WASAPI), CTranslate2 (NLLB-200 1.3B INT8), Faster-Whisper (Large-v3-Turbo / Small / Base), LM Studio / Direct CUDA `llama-server` / Ollama API, .NET 8 WinForms Setup Installer  
 **Location:** `C:\_CODE\Utilites\Translate`
@@ -8,6 +8,10 @@
 ---
 
 ## 🛠️ Development Log
+
+### v1.4.4 (2027-01-01) — Раздельный выбор устройства Whisper (Авто / CPU / GPU) и проверка свободной VRAM (≥ 2.5 ГБ)
+- В `app/speech_recognizer.py` добавлена функция `get_free_gpu_vram_mb()` (`nvidia-smi`) и умная логика выбора устройства `stt_device`: в режиме `Авто` Whisper запускается на CUDA только если есть `cuDNN 9` **и** свободно не меньше заданного порога VRAM (по умолчанию `2500 МБ` = 2.5 ГБ); при нехватке VRAM автоматически используется CPU INT8 без выгрузки NLLB/LLM.
+- В `SettingsDialog` (`app/ui_main.py`) добавлены отдельные селекторы «Устройство для распознавания речи» (`Авто` / `Только CPU INT8` / `NVIDIA CUDA GPU`) и «Минимум свободной VRAM для Авто-GPU» (`1.5 / 2.5 / 4.0 / 6.0 ГБ`).
 
 ### v1.4.3 (2027-01-01) — Защита Whisper от падения `cudnn64_9.dll` (0xc0000409) на ПК без глобального cuDNN 9
 - По логам домашнего ноутбука Ryzen (`RTX 3060 Laptop GPU`, `Faulting module: cudnn64_9.dll 9.1.0.70, code 0xc0000409`) выявлено, что CTranslate2 поставляет лишь 420 КБ заглушку `cudnn64_9.dll`, которая вызывает `abort()` при первом проходе Conv1D энкодера Whisper, если на ПК не установлены `cudnn_ops64_9.dll` и `cudnn_cnn64_9.dll` (~600 МБ).

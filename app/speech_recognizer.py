@@ -78,6 +78,26 @@ def resolve_whisper_lang(src_lang: str) -> Optional[str]:
     return None
 
 
+def get_free_gpu_vram_mb() -> int:
+    """Query free NVIDIA GPU VRAM in megabytes via nvidia-smi (returns -1 if unavailable)."""
+    if sys.platform == "win32":
+        try:
+            import subprocess
+            res = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                first_line = res.stdout.strip().splitlines()[0].strip()
+                return int(float(first_line))
+        except Exception:
+            pass
+    return -1
+
+
 def list_audio_input_devices() -> List[Dict[str, str]]:
     """Return available microphone input devices via QtMultimedia."""
     devices = []
@@ -187,11 +207,13 @@ class SpeechEngine:
             if target_size not in WHISPER_CATALOG:
                 target_size = "turbo"
 
-            desired_device = config.get("device", "auto")
+            stt_device = config.get("stt_device", "auto")
+            min_vram_mb = int(config.get("stt_min_free_vram_mb", 2500) or 2500)
+
             if self.is_loaded and self.model is not None and self.loaded_size == target_size:
                 if not (
-                    (desired_device == "cpu" and self.device == "cuda")
-                    or (desired_device == "cuda" and self.device == "cpu")
+                    (stt_device == "cpu" and self.device == "cuda")
+                    or (stt_device == "cuda" and self.device == "cpu")
                 ):
                     return True
                 self.model = None
@@ -204,8 +226,21 @@ class SpeechEngine:
 
             from faster_whisper import WhisperModel
 
-            # Never force CUDA for Whisper without verified cuDNN 9 ops/cnn DLLs (prevents 0xc0000409 abort)
-            try_cuda = (desired_device in ("cuda", "auto")) and self.check_cuda_available()
+            # Determine whether Whisper should run on CUDA or CPU INT8
+            try_cuda = False
+            if stt_device == "cpu":
+                try_cuda = False
+            elif stt_device == "cuda":
+                try_cuda = self.check_cuda_available()
+            else:  # "auto"
+                if self.check_cuda_available():
+                    free_vram = get_free_gpu_vram_mb()
+                    if free_vram >= 0 and free_vram < min_vram_mb:
+                        print(f"[Speech] Свободно {free_vram} МБ VRAM (< {min_vram_mb} МБ) — запуск Whisper на CPU INT8.")
+                        try_cuda = False
+                    else:
+                        try_cuda = True
+
             cpu_threads = min(8, max(2, os.cpu_count() or 4))
 
             if try_cuda:
