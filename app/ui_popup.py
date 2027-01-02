@@ -10,6 +10,8 @@ from app.languages_data import ALL_CANONICAL_LANGS, get_sorted_languages
 from app.translator_nllb import nllb_translator
 from app.translator_lmstudio import lmstudio_translator
 from app.hotkey_service import set_clipboard_text
+from app.theme import get_palette, is_dark_mode, install_combo_hover_view
+from app.tts_service import tts_service
 
 
 class PopupTranslateWorker(QThread):
@@ -55,7 +57,9 @@ class FloatingPopup(QWidget):
         self._drag_pos = QPoint()
 
         self.init_ui()
+        self.apply_theme()
         self.init_shortcuts()
+        tts_service.state_changed.connect(self._on_tts_state_changed)
 
     def init_ui(self):
         self.setFixedSize(460, 320)
@@ -110,7 +114,7 @@ class FloatingPopup(QWidget):
         header.addWidget(self.engine_pill)
 
         # Target language combo
-        self.lang_combo = QComboBox(self)
+        self.lang_combo = install_combo_hover_view(QComboBox(self))
         self.lang_combo.setStyleSheet("""
             QComboBox {
                 background-color: #242936;
@@ -250,6 +254,14 @@ class FloatingPopup(QWidget):
 
         bottom.addStretch()
 
+        # Offline TTS Speaker button
+        self.tts_btn = QPushButton("🔊", self)
+        self.tts_btn.setFixedSize(30, 26)
+        self.tts_btn.setToolTip("Озвучить перевод")
+        self.tts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tts_btn.clicked.connect(self._toggle_tts)
+        bottom.addWidget(self.tts_btn)
+
         # Replace button
         self.replace_btn = QPushButton("Вставить (Заменить)", self)
         self.replace_btn.setStyleSheet("""
@@ -291,6 +303,81 @@ class FloatingPopup(QWidget):
 
         card_layout.addLayout(bottom)
         outer_layout.addWidget(self.card)
+
+    def apply_theme(self):
+        p = get_palette(is_dark_mode())
+        self.card.setStyleSheet(f"""
+            #popupCard {{
+                background-color: {p['popup_bg']};
+                border: 1px solid {p['popup_border']};
+                border-radius: 12px;
+            }}
+        """)
+        self.trans_text.setStyleSheet(f"""
+            QTextEdit {{
+                background-color: {p['input_bg']};
+                color: {p['text_main']};
+                border: 1px solid {p['card_border']};
+                border-radius: 8px;
+                padding: 8px;
+                font-size: 13px;
+                line-height: 1.4;
+            }}
+        """)
+        self.lang_combo.setStyleSheet(f"""
+            QComboBox {{
+                background-color: {p['tool_bg']};
+                color: {p['text_main']};
+                border: 1px solid {p['tool_border']};
+                border-radius: 6px;
+                padding: 3px 8px;
+                font-size: 11px;
+            }}
+            QComboBox::drop-down {{ border: none; }}
+            QComboBox QAbstractItemView {{
+                background-color: {p['card_bg']};
+                color: {p['text_main']};
+                selection-background-color: #2563eb;
+                selection-color: #ffffff;
+            }}
+        """)
+        self.replace_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {p['tool_bg']};
+                color: {p['tool_text']};
+                border: 1px solid {p['tool_border']};
+                border-radius: 6px;
+                padding: 5px 12px;
+                font-size: 11px;
+                font-weight: 500;
+            }}
+            QPushButton:hover {{
+                background-color: {p['tool_hover']};
+                color: {p['text_main']};
+            }}
+        """)
+        if hasattr(self, "tts_btn"):
+            self.tts_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: {p['tool_bg']};
+                    color: {p['tool_text']};
+                    border: 1px solid {p['tool_border']};
+                    border-radius: 6px;
+                    font-size: 12px;
+                }}
+                QPushButton:hover {{
+                    background-color: {p['tool_hover']};
+                }}
+            """)
+
+    def _toggle_tts(self):
+        text = self.translated_text or self.trans_text.toPlainText().strip()
+        tgt_lang = self.lang_combo.currentData() or "auto"
+        tts_service.toggle_speak(text, lang_hint=tgt_lang, tag="popup")
+
+    def _on_tts_state_changed(self, is_playing: bool, active_tag: str):
+        if hasattr(self, "tts_btn"):
+            self.tts_btn.setText("⏹" if (is_playing and active_tag == "popup") else "🔊")
 
     def init_shortcuts(self):
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.hide)

@@ -14,7 +14,7 @@ namespace LocalTranslatorSetup
 {
     internal static class SetupProgram
     {
-        public const string AppVersion = "1.4.4";
+        public const string AppVersion = "1.5.11";
         public const string AppName = "Local Translator";
         public const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\LocalTranslator";
 

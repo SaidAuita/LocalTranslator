@@ -8,12 +8,12 @@ from PyQt6.QtWidgets import (
     QPushButton, QComboBox, QSplitter, QFrame, QDialog, QProgressBar,
     QMessageBox, QLineEdit, QCheckBox, QGroupBox, QStatusBar,
     QCompleter, QSizePolicy, QScrollArea, QGridLayout, QKeySequenceEdit,
-    QFileDialog, QApplication
+    QFileDialog, QApplication, QSlider, QTabWidget
 )
 from PyQt6.QtGui import QKeySequence, QShortcut
 
 from app.config import (
-    config, LANGUAGES, APP_DIR, get_windows_drives,
+    config, LANGUAGES, APP_DIR, APP_VERSION, get_windows_drives,
     get_effective_models_root, resolve_nllb_model_dir
 )
 from app.languages_data import (
@@ -23,16 +23,158 @@ from app.i18n import tr, UI_LANGUAGES
 from app.translator_nllb import nllb_translator
 from app.translator_lmstudio import lmstudio_translator
 from app.model_downloader import (
-    ModelDownloader, WHISPER_CATALOG, is_whisper_model_complete
+    ModelDownloader, Cudnn9Downloader, WHISPER_CATALOG, is_whisper_model_complete
 )
 from app.speech_recognizer import (
     VoiceInputController, speech_engine, list_audio_input_devices
 )
+from app.audio_devices import (
+    list_audio_output_devices,
+    get_endpoint_volume_and_mute,
+    set_endpoint_volume,
+)
+from app.voice_commands import (
+    parse_voice_commands,
+    render_tokens_for_plain_editor,
+    COMMAND_ACTION_KEYS,
+    get_effective_trigger,
+    get_effective_phrases,
+    get_preset_for_lang,
+)
+from app.tts_service import tts_service
 from app.hotkey_service import (
     set_clipboard_text, get_clipboard_text,
     pynput_to_qt, qt_to_pynput
 )
 from app.ui_snippet import ScreenSnipper, pixmap_to_base64
+from app.theme import (
+    is_dark_mode, get_palette, get_main_window_qss,
+    get_dialog_qss, AudioWaveformWidget, VuLevelMeterWidget,
+    install_combo_hover_view, ComboHoverDelegate, HoverListView
+)
+
+
+def format_app_window_title() -> str:
+    base = tr("app_title")
+    if "Local Translator" in base:
+        return base.replace("Local Translator", f"Local Translator v{APP_VERSION}", 1)
+    return f"{base} (v{APP_VERSION})"
+
+
+class VoiceLaunchCardButton(QFrame):
+    """
+    Two-line studio voice recording launch button (Auto-stop vs Continuous Manual),
+    matching the Adobe Audition-inspired light & dark UI mockup.
+    """
+
+    clicked = pyqtSignal()
+
+    def __init__(self, variant: str = "autostop", parent=None):
+        super().__init__(parent)
+        self.variant = variant  # "autostop" | "manual"
+        self.is_active_recording = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(48)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 5, 10, 5)
+        lay.setSpacing(8)
+
+        self.icon_lbl = QLabel("🎤" if variant == "autostop" else "🎙", self)
+        self.icon_lbl.setFixedWidth(22)
+        self.icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.icon_lbl)
+
+        v = QVBoxLayout()
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(1)
+        self.title_lbl = QLabel("", self)
+        self.sub_lbl = QLabel("", self)
+        v.addWidget(self.title_lbl)
+        v.addWidget(self.sub_lbl)
+        lay.addLayout(v, 1)
+
+        self.retranslate()
+        self.apply_style()
+
+    def retranslate(self):
+        sec = str(config.get("stt_silence_seconds", 1.8) or 1.8).replace(".", ",")
+        if self.variant == "autostop":
+            prefix = "⏹ " if self.is_active_recording else ""
+            self.title_lbl.setText(f"{prefix}{tr('voice_rec_autostop_title')}")
+            self.sub_lbl.setText(tr("voice_rec_autostop_sub").format(sec=sec))
+        else:
+            prefix = "⏹ " if self.is_active_recording else ""
+            self.title_lbl.setText(f"{prefix}{tr('voice_rec_manual_title')}")
+            self.sub_lbl.setText(tr("voice_rec_manual_sub"))
+
+    def set_recording_active(self, active: bool):
+        self.is_active_recording = active
+        self.retranslate()
+        self.apply_style()
+
+    def apply_style(self):
+        dark = is_dark_mode()
+        obj_name = f"voiceCard_{self.variant}"
+        self.setObjectName(obj_name)
+
+        if self.variant == "autostop":
+            if dark:
+                bg = "#1e3a8a" if self.is_active_recording else "#142238"
+                hover = "#1d4ed8" if self.is_active_recording else "#1b3152"
+                bdr = "2px solid #60a5fa" if self.is_active_recording else "1px solid #2563eb"
+                t_col = "#ffffff" if self.is_active_recording else "#bfdbfe"
+                s_col = "#dbeafe" if self.is_active_recording else "#60a5fa"
+            else:
+                bg = "#dbeafe" if self.is_active_recording else "#eff6ff"
+                hover = "#bfdbfe" if self.is_active_recording else "#e0f2fe"
+                bdr = "2px solid #2563eb" if self.is_active_recording else "1px solid #93c5fd"
+                t_col = "#1e3a8a"
+                s_col = "#2563eb"
+        else:
+            if dark:
+                bg = "#4c1d95" if self.is_active_recording else "#211836"
+                hover = "#5b21b6" if self.is_active_recording else "#2e224d"
+                bdr = "2px solid #c4b5fd" if self.is_active_recording else "1px solid #7c3aed"
+                t_col = "#ffffff" if self.is_active_recording else "#e9d5ff"
+                s_col = "#ede9fe" if self.is_active_recording else "#a78bfa"
+            else:
+                bg = "#ede9fe" if self.is_active_recording else "#f5f3ff"
+                hover = "#ddd6fe" if self.is_active_recording else "#ede9fe"
+                bdr = "2px solid #7c3aed" if self.is_active_recording else "1px solid #c4b5fd"
+                t_col = "#4c1d95"
+                s_col = "#7c3aed"
+
+        self.setStyleSheet(f"""
+            QFrame#{obj_name} {{
+                background-color: {bg};
+                border: {bdr};
+                border-radius: 8px;
+            }}
+            QFrame#{obj_name}:hover {{
+                background-color: {hover};
+            }}
+        """)
+        self.icon_lbl.setStyleSheet("font-size: 17px; background: transparent; border: none;")
+        self.title_lbl.setStyleSheet(f"color: {t_col}; font-size: 12px; font-weight: 700; background: transparent; border: none;")
+        self.sub_lbl.setStyleSheet(f"color: {s_col}; font-size: 10px; font-weight: 500; background: transparent; border: none;")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+def make_compact_combo(combo: QComboBox, min_chars: int = 12) -> QComboBox:
+    """Prevent QComboBox with long item labels from stretching parent layouts horizontally & enable hover highlight."""
+    combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    combo.setMinimumContentsLength(min_chars)
+    combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    install_combo_hover_view(combo)
+    return combo
 
 
 def get_gpu_display_name() -> str:
@@ -177,32 +319,38 @@ class DownloadDialog(QDialog):
         self.kind = kind
         self.whisper_size = whisper_size or config.get("stt_model_size", "turbo")
         self.succeeded = False
+        dark = is_dark_mode()
+        p = get_palette(dark)
 
         if kind == "whisper":
             spec = WHISPER_CATALOG.get(self.whisper_size, WHISPER_CATALOG["turbo"])
             title = f"Загрузка модели речи • {spec['title']}"
             header = f"Загрузка модели распознавания речи {spec['title']}..."
             self.downloader = ModelDownloader.for_whisper(self.whisper_size, proxy=config.get("proxy", ""))
+        elif kind == "cudnn9":
+            title = "Загрузка ускорения GPU • NVIDIA cuDNN 9"
+            header = "Загрузка библиотек NVIDIA cuDNN 9 для GPU-ускорения Whisper..."
+            self.downloader = Cudnn9Downloader(proxy=config.get("proxy", ""))
         else:
             title = "Загрузка офлайн-переводчика NLLB-200 1.3B"
             header = "Загрузка модели Meta NLLB-200 1.3B (~1.38 ГБ)..."
             self.downloader = ModelDownloader(proxy=config.get("proxy", ""))
 
         self.setWindowTitle(title)
-        self.setFixedSize(520, 240)
-        self.setStyleSheet("""
-            QDialog { background-color: #16181f; color: #e2e8f0; }
-            QLabel { color: #cbd5e1; font-size: 12px; }
-            QProgressBar {
-                background-color: #212530; border: 1px solid #334155;
-                border-radius: 6px; text-align: center; color: white; height: 22px;
-            }
-            QProgressBar::chunk { background-color: #2563eb; border-radius: 5px; }
-            QPushButton {
-                background-color: #334155; color: white; border: none;
-                border-radius: 6px; padding: 6px 16px; font-weight: 600;
-            }
-            QPushButton:hover { background-color: #475569; }
+        self.setFixedSize(530, 245)
+        self.setStyleSheet(get_dialog_qss(dark) + f"""
+            QProgressBar {{
+                background-color: {p['input_dlg_bg']};
+                border: 1px solid {p['input_border']};
+                border-radius: 6px;
+                text-align: center;
+                color: {p['text_main']};
+                height: 22px;
+            }}
+            QProgressBar::chunk {{
+                background-color: #2563eb;
+                border-radius: 5px;
+            }}
         """)
 
         layout = QVBoxLayout(self)
@@ -210,11 +358,11 @@ class DownloadDialog(QDialog):
         layout.setSpacing(10)
 
         self.title_lbl = QLabel(header, self)
-        self.title_lbl.setStyleSheet("font-weight: bold; font-size: 13px; color: #f8fafc;")
+        self.title_lbl.setStyleSheet(f"font-weight: bold; font-size: 13px; color: {p['text_main']};")
         layout.addWidget(self.title_lbl)
 
         self.path_lbl = QLabel(f"📁 Папка сохранения: {self.downloader.target_dir}", self)
-        self.path_lbl.setStyleSheet("color: #64748b; font-size: 11px;")
+        self.path_lbl.setStyleSheet(f"color: {p['text_dim']}; font-size: 11px;")
         self.path_lbl.setWordWrap(True)
         layout.addWidget(self.path_lbl)
 
@@ -227,7 +375,7 @@ class DownloadDialog(QDialog):
         layout.addWidget(self.pbar)
 
         self.info_lbl = QLabel("", self)
-        self.info_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.info_lbl.setStyleSheet(f"color: {p['text_muted']}; font-size: 11px;")
         layout.addWidget(self.info_lbl)
 
         layout.addStretch()
@@ -235,6 +383,7 @@ class DownloadDialog(QDialog):
         h_btn = QHBoxLayout()
         h_btn.addStretch()
         self.cancel_btn = QPushButton("Отмена", self)
+        self.cancel_btn.setObjectName("secBtn")
         self.cancel_btn.clicked.connect(self.cancel_download)
         h_btn.addWidget(self.cancel_btn)
         layout.addLayout(h_btn)
@@ -275,45 +424,21 @@ class DownloadDialog(QDialog):
 # --- Friendly Setup Wizard for Unprepared Users ---
 
 class SetupWizardDialog(QDialog):
-    """
-    One-screen friendly onboarding & AI model manager for unprepared users.
-    Lets users pick any drive for heavy AI models, auto-detects moved models,
-    and downloads Offline Translator (NLLB) & Voice Dictation (Whisper) in 1 click.
-    """
-
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(tr("wizard_title"))
-        self.resize(620, 560)
-        self.setMinimumSize(560, 500)
-        self.setStyleSheet("""
-            QDialog { background-color: #13151c; color: #e2e8f0; }
-            QFrame#wizCard {
-                background-color: #1b1e28; border: 1px solid #2d3345; border-radius: 10px;
-            }
-            QLabel { color: #cbd5e1; font-size: 12px; }
-            QComboBox, QLineEdit {
-                background-color: #232735; color: #f8fafc; border: 1px solid #384152;
-                border-radius: 6px; padding: 6px 10px; font-size: 12px;
-            }
-            QPushButton#primaryBtn {
-                background-color: #2563eb; color: white; border: none;
-                border-radius: 6px; padding: 7px 16px; font-weight: 600; font-size: 12px;
-            }
-            QPushButton#primaryBtn:hover { background-color: #1d4ed8; }
-            QPushButton#secBtn {
-                background-color: #252a38; color: #cbd5e1; border: 1px solid #384152;
-                border-radius: 6px; padding: 6px 14px; font-weight: 600; font-size: 12px;
-            }
-            QPushButton#secBtn:hover { background-color: #32394d; color: white; }
-        """)
+        dark = is_dark_mode()
+        p = get_palette(dark)
+        self.setWindowTitle(f"{tr('wizard_title')} • v{APP_VERSION}")
+        self.resize(650, 580)
+        self.setMinimumSize(580, 520)
+        self.setStyleSheet(get_dialog_qss(dark))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(12)
 
         hdr = QLabel("🪄 Быстрая настройка Local Translator", self)
-        hdr.setStyleSheet("font-size: 17px; font-weight: bold; color: #f8fafc;")
+        hdr.setStyleSheet(f"font-size: 17px; font-weight: bold; color: {p['text_main']};")
         root.addWidget(hdr)
 
         sub = QLabel(
@@ -322,7 +447,7 @@ class SetupWizardDialog(QDialog):
             self,
         )
         sub.setWordWrap(True)
-        sub.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        sub.setStyleSheet(f"color: {p['text_muted']}; font-size: 12px;")
         root.addWidget(sub)
 
         # Card 1: Storage Drive Selector
@@ -332,16 +457,16 @@ class SetupWizardDialog(QDialog):
         l1.setContentsMargins(14, 12, 14, 12)
         l1.setSpacing(8)
         t1 = QLabel("1. Диск и папка хранения моделей (чтобы не занимать системный диск C:)", self)
-        t1.setStyleSheet("font-weight: bold; color: #f1f5f9; font-size: 13px;")
+        t1.setWordWrap(True)
+        t1.setStyleSheet(f"font-weight: bold; color: {p['text_main']}; font-size: 13px;")
         l1.addWidget(t1)
 
         h_dir = QHBoxLayout()
-        self.drive_combo = QComboBox(self)
+        self.drive_combo = make_compact_combo(QComboBox(self), 16)
         self.drive_combo.setMinimumHeight(34)
-        cur_root = get_effective_models_root()
+        cur_root = os.path.realpath(get_effective_models_root())
         added_paths = set()
 
-        # Populate current effective folder first
         self.drive_combo.addItem(f"📁 Текущая папка: {cur_root}", cur_root)
         added_paths.add(os.path.normcase(os.path.normpath(cur_root)))
 
@@ -362,6 +487,7 @@ class SetupWizardDialog(QDialog):
         browse_btn = QPushButton("Обзор...", self)
         browse_btn.setObjectName("secBtn")
         browse_btn.setMinimumHeight(34)
+        browse_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         browse_btn.clicked.connect(self._browse_folder)
         h_dir.addWidget(browse_btn)
         l1.addLayout(h_dir)
@@ -372,17 +498,19 @@ class SetupWizardDialog(QDialog):
         c2.setObjectName("wizCard")
         l2 = QHBoxLayout(c2)
         l2.setContentsMargins(14, 12, 14, 12)
+        l2.setSpacing(12)
         v2 = QVBoxLayout()
         t2 = QLabel("2. Офлайн-переводчик Meta NLLB 1.3B (200+ языков, без интернета)", self)
-        t2.setStyleSheet("font-weight: bold; color: #f1f5f9; font-size: 13px;")
+        t2.setWordWrap(True)
+        t2.setStyleSheet(f"font-weight: bold; color: {p['text_main']}; font-size: 13px;")
         v2.addWidget(t2)
         self.nllb_status_lbl = QLabel("", self)
         self.nllb_status_lbl.setWordWrap(True)
         v2.addWidget(self.nllb_status_lbl)
         l2.addLayout(v2, 1)
         self.nllb_dl_btn = QPushButton("⬇ Скачать (~1.38 ГБ)", self)
-        self.nllb_dl_btn.setObjectName("primaryBtn")
         self.nllb_dl_btn.setMinimumHeight(36)
+        self.nllb_dl_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.nllb_dl_btn.clicked.connect(self._download_nllb)
         l2.addWidget(self.nllb_dl_btn)
         root.addWidget(c2)
@@ -394,40 +522,43 @@ class SetupWizardDialog(QDialog):
         l3.setContentsMargins(14, 12, 14, 12)
         l3.setSpacing(8)
         t3 = QLabel("3. Голосовой ввод с микрофона (диктовка как в смартфоне • Whisper AI)", self)
-        t3.setStyleSheet("font-weight: bold; color: #f1f5f9; font-size: 13px;")
+        t3.setWordWrap(True)
+        t3.setStyleSheet(f"font-weight: bold; color: {p['text_main']}; font-size: 13px;")
         l3.addWidget(t3)
 
         h3 = QHBoxLayout()
-        self.whisper_combo = QComboBox(self)
+        self.whisper_combo = make_compact_combo(QComboBox(self), 16)
         self.whisper_combo.setMinimumHeight(34)
-        self.whisper_combo.addItem("⭐ Large-v3 Turbo (~809 МБ) — максимальная точность и скорость (Рекомендуется)", "turbo")
+        self.whisper_combo.addItem("⭐ Large-v3 Turbo (~809 МБ) — максимальная точность и скорость (GPU / 99 языков)", "turbo")
+        self.whisper_combo.addItem("🚀 NVIDIA Parakeet TDT 0.6B (~630 МБ) — резервный быстрый движок для CPU без GPU", "parakeet_v3")
         self.whisper_combo.addItem("⚡ Whisper Small (~465 МБ) — оптимальный баланс для любых ПК", "small")
         self.whisper_combo.addItem("🪶 Whisper Base (~145 МБ) — лёгкая модель для слабых ноутбуков", "base")
-        cur_w = config.get("stt_model_size", "turbo")
-        w_idx = self.whisper_combo.findData(cur_w)
+        w_idx = self.whisper_combo.findData(config.get("stt_model_size", "turbo"))
         if w_idx >= 0:
             self.whisper_combo.setCurrentIndex(w_idx)
         self.whisper_combo.currentIndexChanged.connect(self._on_whisper_tier_changed)
         h3.addWidget(self.whisper_combo, 1)
 
         self.whisper_dl_btn = QPushButton("⬇ Скачать", self)
-        self.whisper_dl_btn.setObjectName("primaryBtn")
         self.whisper_dl_btn.setMinimumHeight(34)
+        self.whisper_dl_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.whisper_dl_btn.clicked.connect(self._download_whisper)
         h3.addWidget(self.whisper_dl_btn)
         l3.addLayout(h3)
 
         self.whisper_status_lbl = QLabel("", self)
+        self.whisper_status_lbl.setWordWrap(True)
         l3.addWidget(self.whisper_status_lbl)
         root.addWidget(c3)
 
-        # Card 4: Auto-discovered Local LLMs (Ollama / LM Studio)
+        # Card 4: Auto-discovered Local LLMs
         c4 = QFrame(self)
         c4.setObjectName("wizCard")
         l4 = QVBoxLayout(c4)
         l4.setContentsMargins(14, 10, 14, 10)
         t4 = QLabel("4. Дополнительные локальные нейросети (LM Studio / Ollama / Скриншот OCR)", self)
-        t4.setStyleSheet("font-weight: bold; color: #f1f5f9; font-size: 13px;")
+        t4.setWordWrap(True)
+        t4.setStyleSheet(f"font-weight: bold; color: {p['text_main']}; font-size: 13px;")
         l4.addWidget(t4)
         self.llm_status_lbl = QLabel("", self)
         self.llm_status_lbl.setWordWrap(True)
@@ -440,12 +571,10 @@ class SetupWizardDialog(QDialog):
         footer = QHBoxLayout()
         self.autostart_cb = QCheckBox("Запускать переводчик в трее вместе с Windows", self)
         self.autostart_cb.setChecked(is_windows_autostart_enabled())
-        self.autostart_cb.setStyleSheet("color: #cbd5e1; font-size: 12px;")
         footer.addWidget(self.autostart_cb)
         footer.addStretch()
 
         done_btn = QPushButton("Готово — Начать работу ✓", self)
-        done_btn.setObjectName("primaryBtn")
         done_btn.setMinimumHeight(38)
         done_btn.clicked.connect(self._finish)
         footer.addWidget(done_btn)
@@ -490,33 +619,34 @@ class SetupWizardDialog(QDialog):
         self.refresh_statuses()
 
     def refresh_statuses(self):
-        # NLLB
+        ok_col = "#059669" if not is_dark_mode() else "#10b981"
+        warn_col = "#d97706" if not is_dark_mode() else "#f59e0b"
+        muted_col = get_palette(is_dark_mode())["text_muted"]
+
         dl = ModelDownloader()
         if dl.is_model_complete():
-            self.nllb_status_lbl.setText(f"✓ Готова к работе ({resolve_nllb_model_dir()})")
-            self.nllb_status_lbl.setStyleSheet("color: #10b981; font-weight: 600;")
+            self.nllb_status_lbl.setText(f"✓ Готова к работе: {resolve_nllb_model_dir()}")
+            self.nllb_status_lbl.setStyleSheet(f"color: {ok_col}; font-weight: 600;")
             self.nllb_dl_btn.setText("✓ Установлена")
             self.nllb_dl_btn.setEnabled(False)
         else:
             self.nllb_status_lbl.setText("Не установлена • Скачивается один раз и работает полностью без интернета.")
-            self.nllb_status_lbl.setStyleSheet("color: #f59e0b;")
+            self.nllb_status_lbl.setStyleSheet(f"color: {warn_col};")
             self.nllb_dl_btn.setText("⬇ Скачать (~1.38 ГБ)")
             self.nllb_dl_btn.setEnabled(True)
 
-        # Whisper
         tier = self.whisper_combo.currentData() or "turbo"
         if is_whisper_model_complete(tier):
             self.whisper_status_lbl.setText("✓ Модель распознавания речи установлена и готова к диктовке с микрофона!")
-            self.whisper_status_lbl.setStyleSheet("color: #10b981; font-weight: 600;")
+            self.whisper_status_lbl.setStyleSheet(f"color: {ok_col}; font-weight: 600;")
             self.whisper_dl_btn.setText("✓ Установлена")
             self.whisper_dl_btn.setEnabled(False)
         else:
             self.whisper_status_lbl.setText("Нажмите «Скачать», чтобы включить быстрый голосовой ввод с микрофона (Ctrl+Shift+M).")
-            self.whisper_status_lbl.setStyleSheet("color: #94a3b8;")
+            self.whisper_status_lbl.setStyleSheet(f"color: {muted_col};")
             self.whisper_dl_btn.setText("⬇ Скачать")
             self.whisper_dl_btn.setEnabled(True)
 
-        # Local LLMs
         from app.local_models import get_all_local_models, pick_best_local_model
         models = get_all_local_models()
         best = pick_best_local_model(config.get("lm_studio_model", ""), config.get("local_model_backend", "auto"))
@@ -526,81 +656,75 @@ class SetupWizardDialog(QDialog):
                 f"✓ Автоматически обнаружено локальных LLM на дисках: {len(models)} шт. "
                 f"Активная: [{b_name}] {best['name']}"
             )
-            self.llm_status_lbl.setStyleSheet("color: #10b981;")
+            self.llm_status_lbl.setStyleSheet(f"color: {ok_col}; font-weight: 500;")
         else:
             self.llm_status_lbl.setText(
                 "ℹ️ LM Studio / Ollama не обнаружены (не обязательны — встроенный переводчик NLLB и голос Whisper работают самостоятельно)."
             )
-            self.llm_status_lbl.setStyleSheet("color: #94a3b8;")
+            self.llm_status_lbl.setStyleSheet(f"color: {muted_col};")
 
     def _finish(self):
         set_windows_autostart(self.autostart_cb.isChecked())
         config.set("first_run_completed", True)
-        # If user has no local LLM installed at all, switch default mode to NLLB so there's no error panel
         from app.local_models import pick_best_local_model
         if not pick_best_local_model() and config.get("engine") == "compare":
             config.set("engine", "nllb")
         self.accept()
 
 
-# --- Settings Dialog ---
+# --- Tabbed Settings Dialog (Zero Clipping, Minimal Scrolling + Customizable Multilingual Commands) ---
 
 class SettingsDialog(QDialog):
     free_vram_clicked = pyqtSignal()
+    global_free_vram_clicked = pyqtSignal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, scroll_to_voice: bool = False, initial_tab: Optional[str] = None):
         super().__init__(parent)
-        self.setWindowTitle(tr("settings_title"))
-        self.resize(600, 740)
-        self.setMinimumSize(520, 540)
-        self.setStyleSheet("""
-            QDialog { background-color: #16181f; color: #e2e8f0; }
-            QLabel { color: #cbd5e1; font-size: 12px; }
-            QLineEdit, QComboBox, QKeySequenceEdit {
-                background-color: #212530; color: #f8fafc;
-                border: 1px solid #334155; border-radius: 6px;
-                padding: 6px 10px; font-size: 12px;
-            }
-            QLineEdit:focus, QComboBox:focus, QKeySequenceEdit:focus { border-color: #3b82f6; }
-            QGroupBox {
-                border: 1px solid #2d3748; border-radius: 8px;
-                margin-top: 14px; font-weight: bold; color: #94a3b8;
-                padding-top: 12px; padding-bottom: 8px;
-            }
-            QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 4px; }
-            QPushButton {
-                background-color: #2563eb; color: white; border: none;
-                border-radius: 6px; padding: 8px 16px; font-weight: 600;
-            }
-            QPushButton:hover { background-color: #1d4ed8; }
-        """)
+        dark = is_dark_mode()
+        p = get_palette(dark)
+        self._initial_gain = float(config.get("stt_mic_gain", 1.0) or 1.0)
+        self._initial_out_dev = config.get("audio_output_device", "") or ""
+        self._initial_out_vol = int(config.get("audio_output_volume", 80) or 80)
+        self._mic_tester = VoiceInputController(self)
+        self._mic_tester.waveform_updated.connect(self._on_test_waveform)
+
+        self.setWindowTitle(f"{tr('settings_title')} • v{APP_VERSION}")
+        self.resize(750, 700)
+        self.setMinimumSize(650, 520)
+        self.setStyleSheet(get_dialog_qss(dark))
 
         dialog_layout = QVBoxLayout(self)
-        dialog_layout.setContentsMargins(16, 16, 16, 16)
-        dialog_layout.setSpacing(12)
+        dialog_layout.setContentsMargins(14, 12, 14, 12)
+        dialog_layout.setSpacing(10)
 
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet("""
-            QScrollArea { background-color: transparent; border: none; }
-            QScrollBar:vertical { border: none; background: #11131a; width: 8px; border-radius: 4px; }
-            QScrollBar::handle:vertical { background: #334155; min-height: 24px; border-radius: 4px; }
-            QScrollBar::handle:vertical:hover { background: #475569; }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-        """)
+        self.tabs = QTabWidget(self)
+        self.tabs.setDocumentMode(False)
+        self._tab_scrolls = []
 
-        scroll_widget = QWidget()
-        scroll_widget.setStyleSheet("background: transparent;")
-        layout = QVBoxLayout(scroll_widget)
-        layout.setContentsMargins(0, 0, 8, 0)
-        layout.setSpacing(12)
+        def _make_tab_page() -> tuple:
+            sc = QScrollArea(self)
+            sc.setWidgetResizable(True)
+            sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            sc.setFrameShape(QFrame.Shape.NoFrame)
+            w = QWidget()
+            w.setStyleSheet("background: transparent;")
+            lay = QVBoxLayout(w)
+            lay.setContentsMargins(10, 8, 12, 10)
+            lay.setSpacing(10)
+            sc.setWidget(w)
+            self._tab_scrolls.append(sc)
+            return sc, lay
 
-        # 1. UI Language
+        # =====================================================================
+        # TAB 0: ⚙ Основные (UI Language, Close/Tray/Autostart, Models Folder & VRAM)
+        # =====================================================================
+        sc_gen, lay_gen = _make_tab_page()
+        self._scroll_area = sc_gen  # backward-compatible reference
+
         self.lang_group = QGroupBox(tr("settings_ui_lang"), self)
         lang_layout = QHBoxLayout(self.lang_group)
-        lang_layout.setContentsMargins(12, 10, 12, 10)
-        self.ui_lang_combo = QComboBox(self)
+        lang_layout.setContentsMargins(12, 8, 12, 8)
+        self.ui_lang_combo = make_compact_combo(QComboBox(self))
         self.ui_lang_combo.setMinimumHeight(34)
         for code, name in UI_LANGUAGES:
             self.ui_lang_combo.addItem(name, code)
@@ -609,33 +733,80 @@ class SettingsDialog(QDialog):
             self.ui_lang_combo.setCurrentIndex(idx)
         self.ui_lang_combo.currentIndexChanged.connect(self.on_ui_lang_changed)
         lang_layout.addWidget(self.ui_lang_combo)
-        layout.addWidget(self.lang_group)
+        lay_gen.addWidget(self.lang_group)
 
-        # 2. Storage Folder & VRAM Group
+        self.tray_group = QGroupBox(tr("settings_tray_group"), self)
+        tray_layout = QVBoxLayout(self.tray_group)
+        tray_layout.setContentsMargins(12, 8, 12, 10)
+        tray_layout.setSpacing(8)
+
+        self.close_action_lbl = QLabel(tr("settings_close_action"), self)
+        self.close_action_lbl.setStyleSheet(f"font-weight: 600; color: {p['text_main']};")
+        tray_layout.addWidget(self.close_action_lbl)
+
+        self.close_action_combo = make_compact_combo(QComboBox(self))
+        self.close_action_combo.setMinimumHeight(34)
+        self.close_action_combo.addItem(tr("settings_close_to_tray"), True)
+        self.close_action_combo.addItem(tr("settings_close_quit"), False)
+        ca_idx = self.close_action_combo.findData(bool(config.get("minimize_to_tray", True)))
+        self.close_action_combo.setCurrentIndex(ca_idx if ca_idx >= 0 else 0)
+        tray_layout.addWidget(self.close_action_combo)
+
+        self.start_min_cb = QCheckBox(tr("settings_start_min"), self)
+        self.start_min_cb.setChecked(config.get("start_minimized", False))
+        tray_layout.addWidget(self.start_min_cb)
+
+        self.win_autostart_cb = QCheckBox("Запускать автоматически при входе в Windows (в системном трее)", self)
+        self.win_autostart_cb.setChecked(is_windows_autostart_enabled())
+        tray_layout.addWidget(self.win_autostart_cb)
+        lay_gen.addWidget(self.tray_group)
+
         self.storage_group = QGroupBox(tr("settings_storage_group"), self)
         st_layout = QVBoxLayout(self.storage_group)
-        st_layout.setContentsMargins(12, 10, 12, 10)
+        st_layout.setContentsMargins(12, 8, 12, 10)
         st_layout.setSpacing(8)
 
         self.models_dir_lbl = QLabel(tr("settings_models_dir"), self)
+        self.models_dir_lbl.setWordWrap(True)
         st_layout.addWidget(self.models_dir_lbl)
 
         h_mdir = QHBoxLayout()
-        self.models_dir_edit = QLineEdit(config.get("models_root_dir", "") or get_effective_models_root(), self)
+        h_mdir.setSpacing(8)
+        cur_mdir = config.get("models_root_dir", "") or os.path.realpath(get_effective_models_root())
+        self.models_dir_edit = QLineEdit(cur_mdir, self)
         self.models_dir_edit.setMinimumHeight(34)
         h_mdir.addWidget(self.models_dir_edit, 1)
 
         self.browse_dir_btn = QPushButton(tr("settings_browse_btn"), self)
+        self.browse_dir_btn.setObjectName("secBtn")
         self.browse_dir_btn.setMinimumHeight(34)
-        self.browse_dir_btn.setStyleSheet("background-color: #1e293b; color: #cbd5e1; border: 1px solid #334155;")
+        self.browse_dir_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.browse_dir_btn.clicked.connect(self._browse_models_dir)
         h_mdir.addWidget(self.browse_dir_btn)
         st_layout.addLayout(h_mdir)
 
-        h_vram = QHBoxLayout()
+        self.vram_live_info_lbl = QLabel("", self)
+        self.vram_live_info_lbl.setWordWrap(True)
+        st_layout.addWidget(self.vram_live_info_lbl)
+
+        vram_grid = QGridLayout()
+        vram_grid.setHorizontalSpacing(10)
+        vram_grid.setVerticalSpacing(8)
+
+        self.vram_cap_lbl = QLabel(tr("settings_vram_cap_lbl"), self)
+        self.vram_cap_combo = make_compact_combo(QComboBox(self))
+        self.vram_cap_combo.setMinimumHeight(34)
+        self.vram_cap_combo.addItem(tr("settings_vram_cap_70"), 70)
+        self.vram_cap_combo.addItem(tr("settings_vram_cap_80"), 80)
+        self.vram_cap_combo.addItem(tr("settings_vram_cap_90"), 90)
+        self.vram_cap_combo.addItem(tr("settings_vram_cap_off"), 0)
+        vc_idx = self.vram_cap_combo.findData(int(config.get("llm_max_vram_pct", 80) if config.get("llm_max_vram_pct") is not None else 80))
+        self.vram_cap_combo.setCurrentIndex(vc_idx if vc_idx >= 0 else 1)
+        vram_grid.addWidget(self.vram_cap_lbl, 0, 0)
+        vram_grid.addWidget(self.vram_cap_combo, 0, 1)
+
         self.vram_lbl = QLabel(tr("settings_vram_timeout"), self)
-        h_vram.addWidget(self.vram_lbl)
-        self.vram_combo = QComboBox(self)
+        self.vram_combo = make_compact_combo(QComboBox(self))
         self.vram_combo.setMinimumHeight(34)
         self.vram_combo.addItem(tr("settings_vram_off"), 0)
         self.vram_combo.addItem(tr("settings_vram_5m"), 5)
@@ -643,32 +814,75 @@ class SettingsDialog(QDialog):
         self.vram_combo.addItem(tr("settings_vram_30m"), 30)
         v_idx = self.vram_combo.findData(int(config.get("vram_timeout_minutes", 15) or 0))
         self.vram_combo.setCurrentIndex(v_idx if v_idx >= 0 else 2)
-        h_vram.addWidget(self.vram_combo, 1)
-        st_layout.addLayout(h_vram)
+        vram_grid.addWidget(self.vram_lbl, 1, 0)
+        vram_grid.addWidget(self.vram_combo, 1, 1)
+        vram_grid.setColumnStretch(1, 1)
+        st_layout.addLayout(vram_grid)
+
+        h_vram_btns = QHBoxLayout()
+        h_vram_btns.setSpacing(8)
 
         self.free_vram_btn = QPushButton(tr("settings_free_vram_btn"), self)
-        self.free_vram_btn.setMinimumHeight(32)
+        self.free_vram_btn.setMinimumHeight(34)
         self.free_vram_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.free_vram_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #1e293b; color: #f59e0b; border: 1px solid #d97706;
-                border-radius: 6px; padding: 5px 14px; font-size: 12px; font-weight: 600;
-            }
-            QPushButton:hover { background-color: #78350f; color: white; }
+        vram_btn_bg = "#1e293b" if dark else "#fffbeb"
+        vram_btn_fg = "#f59e0b" if dark else "#b45309"
+        self.free_vram_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {vram_btn_bg}; color: {vram_btn_fg}; border: 1px solid #d97706;
+                border-radius: 6px; padding: 5px 12px; font-size: 12px; font-weight: 600;
+            }}
+            QPushButton:hover {{ background-color: #d97706; color: white; }}
         """)
         self.free_vram_btn.clicked.connect(self._on_free_vram)
-        st_layout.addWidget(self.free_vram_btn)
-        layout.addWidget(self.storage_group)
+        h_vram_btns.addWidget(self.free_vram_btn, 1)
 
-        # 3. Voice Input (Faster-Whisper) Group
+        self.global_vram_btn = QPushButton(tr("settings_global_vram_btn"), self)
+        self.global_vram_btn.setMinimumHeight(34)
+        self.global_vram_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.global_vram_btn.setToolTip(tr("top_global_vram_tip"))
+        glob_bg = "#3b1219" if dark else "#fef2f2"
+        glob_fg = "#fca5a5" if dark else "#b91c1c"
+        self.global_vram_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {glob_bg}; color: {glob_fg}; border: 1px solid #ef4444;
+                border-radius: 6px; padding: 5px 12px; font-size: 12px; font-weight: 700;
+            }}
+            QPushButton:hover {{ background-color: #dc2626; color: white; }}
+        """)
+        self.global_vram_btn.clicked.connect(self._on_global_free_vram)
+        h_vram_btns.addWidget(self.global_vram_btn, 1)
+        st_layout.addLayout(h_vram_btns)
+
+        self.vram_action_status_lbl = QLabel("", self)
+        self.vram_action_status_lbl.setWordWrap(True)
+        self.vram_action_status_lbl.hide()
+        st_layout.addWidget(self.vram_action_status_lbl)
+        self._refresh_settings_vram_label()
+        lay_gen.addWidget(self.storage_group)
+        lay_gen.addStretch()
+        self.tabs.addTab(sc_gen, tr("tab_general"))
+
+        # =====================================================================
+        # TAB 1: 🎤 Голос и микрофон (Mic, Gain, Whisper / Parakeet 0.6B, DSP, Hotwords)
+        # =====================================================================
+        sc_voice, lay_voice = _make_tab_page()
+
         self.voice_group = QGroupBox(tr("settings_voice_group"), self)
         v_layout = QVBoxLayout(self.voice_group)
-        v_layout.setContentsMargins(12, 10, 12, 10)
+        v_layout.setContentsMargins(12, 8, 12, 10)
         v_layout.setSpacing(8)
 
+        # Side-by-side 2-column grid: Left = Microphone Input, Right = Playback Output & Volume
+        io_grid = QGridLayout()
+        io_grid.setHorizontalSpacing(14)
+        io_grid.setVerticalSpacing(6)
+
+        # --- Left column: Microphone ---
         self.voice_mic_lbl = QLabel(tr("settings_voice_mic"), self)
-        v_layout.addWidget(self.voice_mic_lbl)
-        self.mic_combo = QComboBox(self)
+        io_grid.addWidget(self.voice_mic_lbl, 0, 0)
+
+        self.mic_combo = make_compact_combo(QComboBox(self), 8)
         self.mic_combo.setMinimumHeight(34)
         self.mic_combo.addItem(f"🎙 {tr('settings_voice_mic_default')}", "")
         saved_mic = config.get("stt_mic_device", "")
@@ -678,16 +892,97 @@ class SettingsDialog(QDialog):
             if saved_mic and dev["id"] == saved_mic:
                 sel_mic_idx = i
         self.mic_combo.setCurrentIndex(sel_mic_idx)
-        v_layout.addWidget(self.mic_combo)
+        self.mic_combo.currentIndexChanged.connect(self._restart_mic_test_if_active)
+        io_grid.addWidget(self.mic_combo, 1, 0)
+
+        gain_pct = int(round(self._initial_gain * 100))
+        self.gain_lbl = QLabel(f"{tr('settings_voice_gain')} {gain_pct}%", self)
+        self.gain_lbl.setStyleSheet(f"font-weight: 600; color: {p['text_main']};")
+        io_grid.addWidget(self.gain_lbl, 2, 0)
+
+        h_gain_ctrl = QHBoxLayout()
+        h_gain_ctrl.setSpacing(6)
+        self.gain_slider = QSlider(Qt.Orientation.Horizontal, self)
+        self.gain_slider.setRange(50, 300)
+        self.gain_slider.setSingleStep(10)
+        self.gain_slider.setPageStep(25)
+        self.gain_slider.setValue(max(50, min(300, gain_pct)))
+        self.gain_slider.valueChanged.connect(self._on_gain_slider_changed)
+        h_gain_ctrl.addWidget(self.gain_slider, 1)
+
+        self.test_mic_btn = QPushButton(tr("settings_voice_test_btn"), self)
+        self.test_mic_btn.setObjectName("secBtn")
+        self.test_mic_btn.setMinimumHeight(30)
+        self.test_mic_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.test_mic_btn.clicked.connect(self._toggle_mic_test)
+        h_gain_ctrl.addWidget(self.test_mic_btn)
+        io_grid.addLayout(h_gain_ctrl, 3, 0)
+
+        # --- Right column: Playback Device & Volume ---
+        self.audio_out_lbl = QLabel(tr("settings_audio_out_lbl"), self)
+        io_grid.addWidget(self.audio_out_lbl, 0, 1)
+
+        self.out_dev_combo = make_compact_combo(QComboBox(self), 8)
+        self.out_dev_combo.setMinimumHeight(34)
+        self.out_dev_combo.addItem(f"🔊 {tr('settings_audio_out_default')}", "")
+        sel_out_idx = 0
+        for i, dev in enumerate(list_audio_output_devices(), start=1):
+            self.out_dev_combo.addItem(f"🔊 {dev['name']}", dev["id"])
+            if self._initial_out_dev and dev["id"] == self._initial_out_dev:
+                sel_out_idx = i
+        self.out_dev_combo.setCurrentIndex(sel_out_idx)
+        io_grid.addWidget(self.out_dev_combo, 1, 1)
+
+        sys_vol, _ = get_endpoint_volume_and_mute(self._initial_out_dev)
+        init_vol = sys_vol if sys_vol is not None else self._initial_out_vol
+        self._initial_sys_out_vol = sys_vol
+
+        self.out_vol_lbl = QLabel(f"{tr('settings_audio_out_vol')} {init_vol}%", self)
+        self.out_vol_lbl.setStyleSheet(f"font-weight: 600; color: {p['text_main']};")
+        io_grid.addWidget(self.out_vol_lbl, 2, 1)
+
+        h_out_ctrl = QHBoxLayout()
+        h_out_ctrl.setSpacing(6)
+        self.out_vol_slider = QSlider(Qt.Orientation.Horizontal, self)
+        self.out_vol_slider.setRange(0, 100)
+        self.out_vol_slider.setSingleStep(5)
+        self.out_vol_slider.setPageStep(10)
+        self.out_vol_slider.setValue(max(0, min(100, init_vol)))
+        self.out_vol_slider.valueChanged.connect(self._on_out_vol_changed)
+        h_out_ctrl.addWidget(self.out_vol_slider, 1)
+
+        self.test_out_btn = QPushButton(tr("settings_audio_out_test"), self)
+        self.test_out_btn.setObjectName("secBtn")
+        self.test_out_btn.setMinimumHeight(30)
+        self.test_out_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.test_out_btn.clicked.connect(self._test_audio_output)
+        h_out_ctrl.addWidget(self.test_out_btn)
+        io_grid.addLayout(h_out_ctrl, 3, 1)
+
+        io_grid.setColumnStretch(0, 1)
+        io_grid.setColumnStretch(1, 1)
+        v_layout.addLayout(io_grid)
+
+        self.out_dev_combo.currentIndexChanged.connect(self._on_out_dev_changed)
+
+        self.mute_on_rec_cb = QCheckBox(tr("settings_mute_on_rec"), self)
+        self.mute_on_rec_cb.setChecked(bool(config.get("stt_mute_output_on_record", True)))
+        v_layout.addWidget(self.mute_on_rec_cb)
+
+        self.test_waveform = AudioWaveformWidget(bar_count=120, height=42, parent=self)
+        self.test_waveform.hide()
+        v_layout.addWidget(self.test_waveform)
 
         self.voice_model_lbl = QLabel(tr("settings_voice_model"), self)
         v_layout.addWidget(self.voice_model_lbl)
         h_vm = QHBoxLayout()
-        self.voice_model_combo = QComboBox(self)
+        h_vm.setSpacing(8)
+        self.voice_model_combo = make_compact_combo(QComboBox(self))
         self.voice_model_combo.setMinimumHeight(34)
-        self.voice_model_combo.addItem("⭐ Whisper Large-v3 Turbo (~809 MB • Точность и скорость)", "turbo")
-        self.voice_model_combo.addItem("⚡ Whisper Small (~465 MB • Оптимальный баланс)", "small")
-        self.voice_model_combo.addItem("🪶 Whisper Base (~145 MB • Компактная для CPU)", "base")
+        self.voice_model_combo.addItem("⭐ Whisper Large-v3 Turbo (~809 MB • GPU CUDA / 99+ языков)", "turbo")
+        self.voice_model_combo.addItem("🚀 NVIDIA Parakeet TDT 0.6B v3 (~630 MB • Резервный быстрый ONNX для CPU)", "parakeet_v3")
+        self.voice_model_combo.addItem("⚡ Whisper Small (~465 MB • Оптимальный баланс, 99+ языков)", "small")
+        self.voice_model_combo.addItem("🪶 Whisper Base (~145 MB • Компактная для слабых ПК)", "base")
         vm_idx = self.voice_model_combo.findData(config.get("stt_model_size", "turbo"))
         if vm_idx >= 0:
             self.voice_model_combo.setCurrentIndex(vm_idx)
@@ -696,17 +991,25 @@ class SettingsDialog(QDialog):
 
         self.voice_dl_btn = QPushButton(tr("settings_voice_download"), self)
         self.voice_dl_btn.setMinimumHeight(34)
+        self.voice_dl_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.voice_dl_btn.clicked.connect(self._download_selected_voice_model)
         h_vm.addWidget(self.voice_dl_btn)
         v_layout.addLayout(h_vm)
 
         self.voice_status_lbl = QLabel("", self)
+        self.voice_status_lbl.setWordWrap(True)
         v_layout.addWidget(self.voice_status_lbl)
 
-        h_vdev = QHBoxLayout()
+        self.voice_model_hint_lbl = QLabel("", self)
+        self.voice_model_hint_lbl.setWordWrap(True)
+        v_layout.addWidget(self.voice_model_hint_lbl)
+
+        dev_grid = QGridLayout()
+        dev_grid.setHorizontalSpacing(10)
+        dev_grid.setVerticalSpacing(8)
+
         self.voice_dev_lbl = QLabel(tr("settings_voice_device"), self)
-        h_vdev.addWidget(self.voice_dev_lbl)
-        self.voice_dev_combo = QComboBox(self)
+        self.voice_dev_combo = make_compact_combo(QComboBox(self))
         self.voice_dev_combo.setMinimumHeight(34)
         self.voice_dev_combo.addItem(tr("settings_voice_dev_auto"), "auto")
         self.voice_dev_combo.addItem(tr("settings_voice_dev_cpu"), "cpu")
@@ -714,13 +1017,11 @@ class SettingsDialog(QDialog):
         vd_idx = self.voice_dev_combo.findData(config.get("stt_device", "auto"))
         if vd_idx >= 0:
             self.voice_dev_combo.setCurrentIndex(vd_idx)
-        h_vdev.addWidget(self.voice_dev_combo, 1)
-        v_layout.addLayout(h_vdev)
+        dev_grid.addWidget(self.voice_dev_lbl, 0, 0)
+        dev_grid.addWidget(self.voice_dev_combo, 0, 1)
 
-        h_vvram = QHBoxLayout()
         self.voice_vram_lbl = QLabel(tr("settings_voice_vram_min"), self)
-        h_vvram.addWidget(self.voice_vram_lbl)
-        self.voice_vram_combo = QComboBox(self)
+        self.voice_vram_combo = make_compact_combo(QComboBox(self))
         self.voice_vram_combo.setMinimumHeight(34)
         self.voice_vram_combo.addItem("≥ 1.5 ГБ (1536 МБ)", 1536)
         self.voice_vram_combo.addItem("≥ 2.5 ГБ (Рекомендуется)", 2500)
@@ -728,13 +1029,33 @@ class SettingsDialog(QDialog):
         self.voice_vram_combo.addItem("≥ 6.0 ГБ (6144 МБ)", 6144)
         vv_idx = self.voice_vram_combo.findData(int(config.get("stt_min_free_vram_mb", 2500) or 2500))
         self.voice_vram_combo.setCurrentIndex(vv_idx if vv_idx >= 0 else 1)
-        h_vvram.addWidget(self.voice_vram_combo, 1)
-        v_layout.addLayout(h_vvram)
+        dev_grid.addWidget(self.voice_vram_lbl, 1, 0)
+        dev_grid.addWidget(self.voice_vram_combo, 1, 1)
+        dev_grid.setColumnStretch(1, 1)
+        v_layout.addLayout(dev_grid)
 
         self.voice_vram_combo.setEnabled(self.voice_dev_combo.currentData() == "auto")
-        self.voice_dev_combo.currentIndexChanged.connect(
-            lambda: self.voice_vram_combo.setEnabled(self.voice_dev_combo.currentData() == "auto")
-        )
+        self.voice_dev_combo.currentIndexChanged.connect(self._on_voice_dev_combo_changed)
+        self.voice_vram_combo.currentIndexChanged.connect(self._refresh_voice_gpu_badge)
+
+        self.voice_gpu_info_lbl = QLabel("", self)
+        self.voice_gpu_info_lbl.setWordWrap(True)
+        v_layout.addWidget(self.voice_gpu_info_lbl)
+
+        self.cudnn_dl_btn = QPushButton(tr("settings_cudnn_btn"), self)
+        self.cudnn_dl_btn.setMinimumHeight(32)
+        self.cudnn_dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cudnn_dl_btn.clicked.connect(self._download_cudnn9)
+        self.cudnn_dl_btn.hide()
+        v_layout.addWidget(self.cudnn_dl_btn)
+
+        self.voice_noise_cb = QCheckBox(tr("settings_voice_noise_filter"), self)
+        self.voice_noise_cb.setChecked(config.get("stt_noise_filter", True))
+        v_layout.addWidget(self.voice_noise_cb)
+
+        self.voice_agc_cb = QCheckBox(tr("settings_voice_agc"), self)
+        self.voice_agc_cb.setChecked(config.get("stt_agc", True))
+        v_layout.addWidget(self.voice_agc_cb)
 
         self.voice_autostop_cb = QCheckBox(tr("settings_voice_autostop"), self)
         self.voice_autostop_cb.setChecked(config.get("stt_auto_stop_silence", True))
@@ -748,18 +1069,167 @@ class SettingsDialog(QDialog):
         self.voice_autotran_cb.setChecked(config.get("stt_auto_translate", True))
         v_layout.addWidget(self.voice_autotran_cb)
 
-        self._update_voice_model_status()
-        layout.addWidget(self.voice_group)
+        self.voice_hotwords_lbl = QLabel(tr("settings_voice_hotwords_lbl"), self)
+        self.voice_hotwords_lbl.setWordWrap(True)
+        v_layout.addWidget(self.voice_hotwords_lbl)
 
-        # 4. LM Studio / Ollama Group
+        self.voice_hotwords_edit = QLineEdit(config.get("stt_hotwords", ""), self)
+        self.voice_hotwords_edit.setPlaceholderText(tr("settings_voice_hotwords_ph"))
+        self.voice_hotwords_edit.setMinimumHeight(34)
+        v_layout.addWidget(self.voice_hotwords_edit)
+
+        self._update_voice_model_status()
+        self._refresh_voice_gpu_badge()
+        lay_voice.addWidget(self.voice_group)
+        lay_voice.addStretch()
+        self.tabs.addTab(sc_voice, tr("tab_voice"))
+
+        # =====================================================================
+        # TAB 2: 📄 Диктовка и команды (Document HUD + Customizable Multilingual Commands)
+        # =====================================================================
+        sc_cmd, lay_cmd = _make_tab_page()
+
+        self.gdict_group = QGroupBox(tr("settings_gdict_group"), self)
+        gd_layout = QVBoxLayout(self.gdict_group)
+        gd_layout.setContentsMargins(12, 8, 12, 10)
+        gd_layout.setSpacing(8)
+
+        gd_grid = QGridLayout()
+        gd_grid.setHorizontalSpacing(10)
+        gd_grid.setVerticalSpacing(8)
+
+        self.gdict_hk_lbl = QLabel(tr("settings_gdict_hk"), self)
+        self.gdict_hk_edit = QKeySequenceEdit(
+            QKeySequence(pynput_to_qt(config.get("hotkey_global_dictate", "<ctrl>+<shift>+<space>"))),
+            self,
+        )
+        self.gdict_hk_edit.setMinimumHeight(32)
+        gd_grid.addWidget(self.gdict_hk_lbl, 0, 0)
+        gd_grid.addWidget(self.gdict_hk_edit, 0, 1)
+
+        self.gdict_mode_lbl = QLabel(tr("settings_gdict_mode_lbl"), self)
+        self.gdict_mode_combo = make_compact_combo(QComboBox(self))
+        self.gdict_mode_combo.setMinimumHeight(34)
+        self.gdict_mode_combo.addItem(tr("settings_gdict_mode_stream"), False)
+        self.gdict_mode_combo.addItem(tr("settings_gdict_mode_auto"), True)
+        gm_idx = self.gdict_mode_combo.findData(bool(config.get("global_dictate_autostop", False)))
+        self.gdict_mode_combo.setCurrentIndex(gm_idx if gm_idx >= 0 else 0)
+        gd_grid.addWidget(self.gdict_mode_lbl, 1, 0)
+        gd_grid.addWidget(self.gdict_mode_combo, 1, 1)
+
+        self.gdict_method_lbl = QLabel(tr("settings_gdict_method_lbl"), self)
+        self.gdict_method_combo = make_compact_combo(QComboBox(self))
+        self.gdict_method_combo.setMinimumHeight(34)
+        self.gdict_method_combo.addItem(tr("settings_gdict_method_unicode"), "unicode")
+        self.gdict_method_combo.addItem(tr("settings_gdict_method_clip"), "clipboard")
+        gmeth_idx = self.gdict_method_combo.findData(config.get("global_dictate_method", "unicode"))
+        self.gdict_method_combo.setCurrentIndex(gmeth_idx if gmeth_idx >= 0 else 0)
+        gd_grid.addWidget(self.gdict_method_lbl, 2, 0)
+        gd_grid.addWidget(self.gdict_method_combo, 2, 1)
+        gd_grid.setColumnStretch(1, 1)
+        gd_layout.addLayout(gd_grid)
+
+        self.gdict_keep_open_cb = QCheckBox(tr("settings_gdict_keep_open"), self)
+        self.gdict_keep_open_cb.setChecked(bool(config.get("global_dictate_keep_open", True)))
+        gd_layout.addWidget(self.gdict_keep_open_cb)
+        lay_cmd.addWidget(self.gdict_group)
+
+        # Customizable Voice Formatting Commands Group
+        self.vcmd_group = QGroupBox(tr("vcmd_group_title"), self)
+        vc_lay = QVBoxLayout(self.vcmd_group)
+        vc_lay.setContentsMargins(12, 8, 12, 10)
+        vc_lay.setSpacing(8)
+
+        self.voice_commands_cb = QCheckBox(tr("settings_voice_commands_cb"), self)
+        self.voice_commands_cb.setChecked(bool(config.get("voice_commands_enabled", True)))
+        vc_lay.addWidget(self.voice_commands_cb)
+
+        self.auto_nl_heading_cb = QCheckBox(tr("settings_auto_nl_heading_cb"), self)
+        self.auto_nl_heading_cb.setChecked(bool(config.get("auto_newline_after_heading", True)))
+        vc_lay.addWidget(self.auto_nl_heading_cb)
+
+        self.vcmd_editor_box = QWidget(self)
+        vce_lay = QVBoxLayout(self.vcmd_editor_box)
+        vce_lay.setContentsMargins(0, 2, 0, 0)
+        vce_lay.setSpacing(8)
+
+        # Language Preset Selector + Fill Button
+        h_preset = QHBoxLayout()
+        h_preset.setSpacing(8)
+        h_preset.addWidget(QLabel(tr("vcmd_preset_lbl"), self))
+        self.vcmd_preset_combo = make_compact_combo(QComboBox(self), 10)
+        self.vcmd_preset_combo.setMinimumHeight(32)
+        for code, name in UI_LANGUAGES:
+            self.vcmd_preset_combo.addItem(name, code)
+        p_idx = self.vcmd_preset_combo.findData(config.get("ui_language", "ru"))
+        if p_idx >= 0:
+            self.vcmd_preset_combo.setCurrentIndex(p_idx)
+        h_preset.addWidget(self.vcmd_preset_combo, 1)
+
+        self.vcmd_apply_preset_btn = QPushButton(tr("vcmd_preset_apply_btn"), self)
+        self.vcmd_apply_preset_btn.setObjectName("secBtn")
+        self.vcmd_apply_preset_btn.setMinimumHeight(32)
+        self.vcmd_apply_preset_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.vcmd_apply_preset_btn.clicked.connect(self._apply_selected_vcmd_preset)
+        h_preset.addWidget(self.vcmd_apply_preset_btn)
+        vce_lay.addLayout(h_preset)
+
+        # Trigger Keyword Editor
+        trig_lbl = QLabel(tr("vcmd_trigger_lbl"), self)
+        trig_lbl.setStyleSheet(f"font-weight: 700; color: {p['text_main']};")
+        trig_lbl.setWordWrap(True)
+        vce_lay.addWidget(trig_lbl)
+
+        self.vcmd_trigger_edit = QLineEdit(get_effective_trigger(), self)
+        self.vcmd_trigger_edit.setMinimumHeight(34)
+        self.vcmd_trigger_edit.setPlaceholderText("команда, макрос / command")
+        vce_lay.addWidget(self.vcmd_trigger_edit)
+
+        ph_hint = QLabel(tr("vcmd_phrases_hint"), self)
+        ph_hint.setWordWrap(True)
+        ph_hint.setStyleSheet(f"color: {p['text_muted']}; font-size: 11px;")
+        vce_lay.addWidget(ph_hint)
+
+        # Editable Action Phrases Grid
+        cur_phrases = get_effective_phrases()
+        self.vcmd_phrase_edits = {}
+        ph_grid = QGridLayout()
+        ph_grid.setHorizontalSpacing(10)
+        ph_grid.setVerticalSpacing(6)
+
+        for row_i, act_key in enumerate(COMMAND_ACTION_KEYS):
+            lbl_a = QLabel(tr(f"vcmd_act_{act_key}"), self)
+            ed_a = QLineEdit(cur_phrases.get(act_key, ""), self)
+            ed_a.setMinimumHeight(30)
+            self.vcmd_phrase_edits[act_key] = ed_a
+            ph_grid.addWidget(lbl_a, row_i, 0)
+            ph_grid.addWidget(ed_a, row_i, 1)
+        ph_grid.setColumnStretch(1, 1)
+        vce_lay.addLayout(ph_grid)
+
+        vc_lay.addWidget(self.vcmd_editor_box)
+        self.vcmd_editor_box.setEnabled(self.voice_commands_cb.isChecked())
+        self.auto_nl_heading_cb.setEnabled(self.voice_commands_cb.isChecked())
+        self.voice_commands_cb.toggled.connect(self.vcmd_editor_box.setEnabled)
+        self.voice_commands_cb.toggled.connect(self.auto_nl_heading_cb.setEnabled)
+
+        lay_cmd.addWidget(self.vcmd_group)
+        lay_cmd.addStretch()
+        self.tabs.addTab(sc_cmd, tr("tab_commands"))
+
+        # =====================================================================
+        # TAB 3: 🤖 Перевод и LLM (LM Studio / Ollama, NLLB 1.3B & Proxy)
+        # =====================================================================
+        sc_eng, lay_eng = _make_tab_page()
+
         self.lms_group = QGroupBox(tr("settings_lms_group"), self)
         lms_layout = QVBoxLayout(self.lms_group)
-        lms_layout.setContentsMargins(12, 10, 12, 10)
+        lms_layout.setContentsMargins(12, 8, 12, 10)
         lms_layout.setSpacing(8)
 
         self.lms_model_lbl = QLabel(tr("settings_lms_model_select"), self)
         lms_layout.addWidget(self.lms_model_lbl)
-        self.lms_model_combo = QComboBox(self)
+        self.lms_model_combo = make_compact_combo(QComboBox(self))
         self.lms_model_combo.setMinimumHeight(34)
         self.lms_model_combo.currentIndexChanged.connect(self.on_lms_model_changed)
         lms_layout.addWidget(self.lms_model_combo)
@@ -767,16 +1237,32 @@ class SettingsDialog(QDialog):
         h_model_btns = QHBoxLayout()
         h_model_btns.setSpacing(10)
         self.refresh_models_btn = QPushButton(tr("settings_lms_refresh_btn"), self)
+        self.refresh_models_btn.setObjectName("secBtn")
         self.refresh_models_btn.setMinimumHeight(30)
-        self.refresh_models_btn.setStyleSheet("background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; font-size: 11px;")
         self.refresh_models_btn.clicked.connect(self.refresh_local_models)
         h_model_btns.addWidget(self.refresh_models_btn)
 
         self.load_model_btn = QPushButton(tr("settings_lms_load_btn"), self)
+        self.load_model_btn.setObjectName("secBtn")
         self.load_model_btn.setMinimumHeight(30)
-        self.load_model_btn.setStyleSheet("background-color: #1e293b; color: #c084fc; border: 1px solid #9333ea; font-size: 11px;")
         self.load_model_btn.clicked.connect(self.load_selected_model)
         h_model_btns.addWidget(self.load_model_btn)
+
+        self.lms_global_vram_btn = QPushButton("🔥 Очистить VRAM", self)
+        self.lms_global_vram_btn.setMinimumHeight(30)
+        self.lms_global_vram_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lms_global_vram_btn.setToolTip(tr("top_global_vram_tip"))
+        self.lms_global_vram_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {'#3b1219' if dark else '#fef2f2'};
+                color: {'#fca5a5' if dark else '#b91c1c'};
+                border: 1px solid #ef4444; border-radius: 6px;
+                padding: 4px 10px; font-size: 12px; font-weight: 700;
+            }}
+            QPushButton:hover {{ background-color: #dc2626; color: white; }}
+        """)
+        self.lms_global_vram_btn.clicked.connect(self._on_global_free_vram)
+        h_model_btns.addWidget(self.lms_global_vram_btn)
         lms_layout.addLayout(h_model_btns)
 
         self.lms_url_lbl = QLabel(tr("settings_lms_url"), self)
@@ -788,14 +1274,14 @@ class SettingsDialog(QDialog):
         h_lms = QHBoxLayout()
         h_lms.setSpacing(10)
         self.test_lms_btn = QPushButton(f"🔍 {tr('settings_test_btn')}", self)
+        self.test_lms_btn.setObjectName("secBtn")
         self.test_lms_btn.setMinimumHeight(34)
-        self.test_lms_btn.setStyleSheet("background-color: #1e293b; color: #38bdf8; border: 1px solid #0284c7;")
         self.test_lms_btn.clicked.connect(self.test_lms)
         h_lms.addWidget(self.test_lms_btn)
 
         self.start_lms_btn = QPushButton(tr("settings_start_lms_btn"), self)
+        self.start_lms_btn.setObjectName("secBtn")
         self.start_lms_btn.setMinimumHeight(34)
-        self.start_lms_btn.setStyleSheet("background-color: #1e293b; color: #10b981; border: 1px solid #059669;")
         self.start_lms_btn.clicked.connect(self.start_lms)
         h_lms.addWidget(self.start_lms_btn)
         lms_layout.addLayout(h_lms)
@@ -807,61 +1293,67 @@ class SettingsDialog(QDialog):
         self.lms_status_lbl = QLabel("", self)
         self.lms_status_lbl.setWordWrap(True)
         lms_layout.addWidget(self.lms_status_lbl)
-        layout.addWidget(self.lms_group)
+        lay_eng.addWidget(self.lms_group)
 
         self.populate_local_models()
 
-        # 5. Local Engine NLLB & Proxy Group
         self.nllb_group = QGroupBox(tr("settings_nllb_group"), self)
-        nllb_layout = QVBoxLayout(self.nllb_group)
-        nllb_layout.setContentsMargins(12, 10, 12, 10)
-        nllb_layout.setSpacing(8)
+        nllb_layout = QGridLayout(self.nllb_group)
+        nllb_layout.setContentsMargins(12, 8, 12, 10)
+        nllb_layout.setHorizontalSpacing(10)
+        nllb_layout.setVerticalSpacing(8)
 
-        h_dev = QHBoxLayout()
         self.dev_lbl = QLabel(tr("settings_device"), self)
-        h_dev.addWidget(self.dev_lbl)
-        self.device_combo = QComboBox(self)
+        self.device_combo = make_compact_combo(QComboBox(self))
         self.device_combo.setMinimumHeight(34)
         gpu_name = get_gpu_display_name()
-        self.device_combo.addItem(tr("settings_dev_auto"), "auto")
+        nllb_auto_lbl = (
+            f"⚡ Авто → выбран GPU CUDA ({gpu_name})"
+            if nllb_translator.check_cuda_available()
+            else tr("settings_dev_auto")
+        )
+        self.device_combo.addItem(nllb_auto_lbl, "auto")
         self.device_combo.addItem(f"NVIDIA CUDA ({gpu_name})", "cuda")
         self.device_combo.addItem(tr("settings_dev_cpu"), "cpu")
         idx = self.device_combo.findData(config.get("device", "auto"))
         if idx >= 0:
             self.device_combo.setCurrentIndex(idx)
-        h_dev.addWidget(self.device_combo, 1)
-        nllb_layout.addLayout(h_dev)
+        nllb_layout.addWidget(self.dev_lbl, 0, 0)
+        nllb_layout.addWidget(self.device_combo, 0, 1)
 
-        h_proxy = QHBoxLayout()
         self.proxy_lbl = QLabel(tr("settings_proxy"), self)
-        h_proxy.addWidget(self.proxy_lbl)
         self.proxy_edit = QLineEdit(config.get("proxy", ""))
         self.proxy_edit.setPlaceholderText("Необязательно (например http://127.0.0.1:10808)")
         self.proxy_edit.setMinimumHeight(34)
-        h_proxy.addWidget(self.proxy_edit, 1)
-        nllb_layout.addLayout(h_proxy)
-        layout.addWidget(self.nllb_group)
+        nllb_layout.addWidget(self.proxy_lbl, 1, 0)
+        nllb_layout.addWidget(self.proxy_edit, 1, 1)
+        nllb_layout.setColumnStretch(1, 1)
+        lay_eng.addWidget(self.nllb_group)
+        lay_eng.addStretch()
+        self.tabs.addTab(sc_eng, tr("tab_engines"))
 
-        # 6. Hotkeys Group
+        # =====================================================================
+        # TAB 4: ⌨ Клавиши (Global Hotkeys & Wrong Layout Auto-Fix)
+        # =====================================================================
+        sc_hk, lay_hk = _make_tab_page()
+
         self.hk_group = QGroupBox(tr("settings_hk_group"), self)
         hk_layout = QVBoxLayout(self.hk_group)
-        hk_layout.setContentsMargins(12, 10, 12, 10)
-        hk_layout.setSpacing(10)
+        hk_layout.setContentsMargins(12, 8, 12, 10)
+        hk_layout.setSpacing(8)
 
         self.hk_enabled_cb = QCheckBox(tr("settings_hk_enable"), self)
         self.hk_enabled_cb.setChecked(config.get("hotkeys_enabled", True))
-        self.hk_enabled_cb.setStyleSheet("color: #f1f5f9; font-weight: 600;")
         hk_layout.addWidget(self.hk_enabled_cb)
 
         self.fix_layout_cb = QCheckBox(tr("settings_fix_layout"), self)
         self.fix_layout_cb.setChecked(config.get("fix_layout_on_translate", True))
-        self.fix_layout_cb.setStyleSheet("color: #38bdf8; font-weight: 500;")
         hk_layout.addWidget(self.fix_layout_cb)
 
         self.hk_container = QWidget(self)
         hk_grid = QGridLayout(self.hk_container)
         hk_grid.setContentsMargins(0, 4, 0, 4)
-        hk_grid.setHorizontalSpacing(12)
+        hk_grid.setHorizontalSpacing(10)
         hk_grid.setVerticalSpacing(8)
 
         self.lbl_hk_trans = QLabel(tr("settings_hk_trans"), self)
@@ -900,51 +1392,48 @@ class SettingsDialog(QDialog):
         hk_grid.addWidget(self.lbl_hk_voice, 5, 0)
         hk_grid.addWidget(self.edit_hk_voice, 5, 1)
 
+        self.lbl_hk_gdict = QLabel(tr("settings_hk_global_dictate"), self)
+        self.edit_hk_gdict = QKeySequenceEdit(QKeySequence(pynput_to_qt(config.get("hotkey_global_dictate", "<ctrl>+<shift>+<space>"))), self)
+        self.edit_hk_gdict.setMinimumHeight(32)
+        hk_grid.addWidget(self.lbl_hk_gdict, 6, 0)
+        hk_grid.addWidget(self.edit_hk_gdict, 6, 1)
+        hk_grid.setColumnStretch(1, 1)
+
+        self.gdict_hk_edit.keySequenceChanged.connect(
+            lambda seq: self.edit_hk_gdict.setKeySequence(seq) if self.edit_hk_gdict.keySequence() != seq else None
+        )
+        self.edit_hk_gdict.keySequenceChanged.connect(
+            lambda seq: self.gdict_hk_edit.setKeySequence(seq) if self.gdict_hk_edit.keySequence() != seq else None
+        )
+
         h_reset = QHBoxLayout()
         self.reset_hk_btn = QPushButton(f"↺ {tr('settings_hk_reset')}", self)
+        self.reset_hk_btn.setObjectName("secBtn")
         self.reset_hk_btn.setMinimumHeight(28)
-        self.reset_hk_btn.setStyleSheet("background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; font-size: 11px;")
         self.reset_hk_btn.clicked.connect(self.reset_hotkeys_to_default)
         h_reset.addWidget(self.reset_hk_btn)
         h_reset.addStretch()
-        hk_grid.addLayout(h_reset, 6, 0, 1, 2)
+        hk_grid.addLayout(h_reset, 7, 0, 1, 2)
 
         hk_layout.addWidget(self.hk_container)
         self.hk_container.setEnabled(self.hk_enabled_cb.isChecked())
         self.hk_enabled_cb.toggled.connect(self.hk_container.setEnabled)
 
         self.hk_info = QLabel(tr("settings_hk_info"), self)
-        self.hk_info.setStyleSheet("color: #64748b; font-size: 11px;")
+        self.hk_info.setWordWrap(True)
+        self.hk_info.setStyleSheet(f"color: {p['text_dim']}; font-size: 11px;")
         hk_layout.addWidget(self.hk_info)
-        layout.addWidget(self.hk_group)
+        lay_hk.addWidget(self.hk_group)
+        lay_hk.addStretch()
+        self.tabs.addTab(sc_hk, tr("tab_hotkeys"))
 
-        # 7. Tray & Startup Group
-        self.tray_group = QGroupBox(tr("settings_tray_group"), self)
-        tray_layout = QVBoxLayout(self.tray_group)
-        tray_layout.setContentsMargins(12, 10, 12, 10)
-        tray_layout.setSpacing(6)
-        self.min_to_tray_cb = QCheckBox(tr("settings_min_to_tray"), self)
-        self.min_to_tray_cb.setChecked(config.get("minimize_to_tray", True))
-        tray_layout.addWidget(self.min_to_tray_cb)
-
-        self.start_min_cb = QCheckBox(tr("settings_start_min"), self)
-        self.start_min_cb.setChecked(config.get("start_minimized", False))
-        tray_layout.addWidget(self.start_min_cb)
-
-        self.win_autostart_cb = QCheckBox("Запускать автоматически при входе в Windows (в системном трее)", self)
-        self.win_autostart_cb.setChecked(is_windows_autostart_enabled())
-        tray_layout.addWidget(self.win_autostart_cb)
-        layout.addWidget(self.tray_group)
-
-        layout.addStretch()
-        scroll.setWidget(scroll_widget)
-        dialog_layout.addWidget(scroll, 1)
+        dialog_layout.addWidget(self.tabs, 1)
 
         btns = QHBoxLayout()
         btns.addStretch()
         self.cancel_btn = QPushButton(tr("settings_cancel"), self)
+        self.cancel_btn.setObjectName("secBtn")
         self.cancel_btn.setMinimumHeight(36)
-        self.cancel_btn.setStyleSheet("background-color: #334155; color: #cbd5e1;")
         self.cancel_btn.clicked.connect(self.reject)
         btns.addWidget(self.cancel_btn)
 
@@ -954,6 +1443,170 @@ class SettingsDialog(QDialog):
         btns.addWidget(self.save_btn)
         dialog_layout.addLayout(btns)
 
+        # Open requested initial tab directly
+        tab_map = {"general": 0, "voice": 1, "commands": 2, "engines": 3, "hotkeys": 4}
+        if initial_tab in tab_map:
+            self.tabs.setCurrentIndex(tab_map[initial_tab])
+        elif scroll_to_voice:
+            self.tabs.setCurrentIndex(1)
+
+    def _apply_selected_vcmd_preset(self):
+        lang_code = self.vcmd_preset_combo.currentData() or "ru"
+        preset = get_preset_for_lang(lang_code)
+        self.vcmd_trigger_edit.setText(str(preset.get("trigger", "command")))
+        ph_dict = preset.get("phrases", {})
+        if isinstance(ph_dict, dict):
+            for act_key, ed in self.vcmd_phrase_edits.items():
+                ed.setText(str(ph_dict.get(act_key, "")))
+
+    def _on_voice_dev_combo_changed(self):
+        self.voice_vram_combo.setEnabled(self.voice_dev_combo.currentData() == "auto")
+        self._refresh_voice_gpu_badge()
+
+    def _refresh_voice_gpu_badge(self):
+        dark = is_dark_mode()
+        ok_col = "#10b981" if dark else "#059669"
+        info_col = "#38bdf8" if dark else "#0284c7"
+        tier = self.voice_model_combo.currentData() or "turbo"
+        if tier == "parakeet_v3":
+            self.cudnn_dl_btn.hide()
+            self.voice_gpu_info_lbl.setText("✓ Режим ONNX Runtime INT8: быстрая работа напрямую на процессоре CPU (VRAM видеокарты не расходуется).")
+            self.voice_gpu_info_lbl.setStyleSheet(f"color: {ok_col}; font-weight: 600; font-size: 11px;")
+            return
+
+        sel_dev = self.voice_dev_combo.currentData() or "auto"
+        sel_vram = int(self.voice_vram_combo.currentData() or 2500)
+
+        has_gpu = speech_engine.has_nvidia_cuda_device()
+        has_cudnn = speech_engine.check_cuda_available() if has_gpu else False
+        auto_idx = self.voice_dev_combo.findData("auto")
+
+        if not has_gpu:
+            if auto_idx >= 0:
+                self.voice_dev_combo.setItemText(auto_idx, "⚡ Авто → сейчас CPU INT8 (GPU не обнаружен)")
+        elif not has_cudnn:
+            if auto_idx >= 0:
+                self.voice_dev_combo.setItemText(auto_idx, "⚡ Авто → сейчас CPU INT8 (требуется cuDNN 9)")
+
+        if sel_dev == "cpu":
+            self.voice_gpu_info_lbl.setText("ℹ️ Выбран режим Только CPU INT8 (видеопамять GPU не расходуется).")
+            self.voice_gpu_info_lbl.setStyleSheet(f"color: {info_col}; font-size: 11px;")
+            self.cudnn_dl_btn.hide()
+        elif not has_gpu:
+            self.voice_gpu_info_lbl.setText("ℹ️ Видеокарта NVIDIA CUDA не обнаружена — активен быстрый режим CPU INT8.")
+            self.voice_gpu_info_lbl.setStyleSheet(f"color: {info_col}; font-size: 11px;")
+            self.cudnn_dl_btn.hide()
+        elif not has_cudnn:
+            self.voice_gpu_info_lbl.setText(
+                "⚡ Обнаружена видеокарта NVIDIA, но на ПК не найдены библиотеки cuDNN 9. "
+                "Скачайте их в 1 клик ниже для многократного ускорения распознавания речи на GPU:"
+            )
+            self.voice_gpu_info_lbl.setStyleSheet("color: #d97706; font-weight: 600; font-size: 11px;")
+            self.cudnn_dl_btn.show()
+        else:
+            from app.speech_recognizer import get_free_gpu_vram_mb
+            free_mb = get_free_gpu_vram_mb()
+            self.cudnn_dl_btn.hide()
+            if 0 <= free_mb < sel_vram:
+                if auto_idx >= 0:
+                    self.voice_dev_combo.setItemText(
+                        auto_idx,
+                        f"⚡ Авто → временно CPU INT8 (свободно {free_mb / 1024.0:.1f} ГБ < {sel_vram / 1024.0:.1f} ГБ)",
+                    )
+            else:
+                if auto_idx >= 0:
+                    free_gb_txt = f" • свободно {free_mb / 1024.0:.1f} ГБ VRAM" if free_mb >= 0 else ""
+                    self.voice_dev_combo.setItemText(auto_idx, f"⚡ Авто → выбран GPU CUDA{free_gb_txt}")
+
+            if sel_dev == "auto" and 0 <= free_mb < sel_vram:
+                self.voice_gpu_info_lbl.setText(
+                    f"ℹ️ cuDNN 9 активен, но сейчас свободно {free_mb} МБ VRAM (< порога {sel_vram} МБ) — временно используется CPU."
+                )
+                self.voice_gpu_info_lbl.setStyleSheet(f"color: {info_col}; font-weight: 600; font-size: 11px;")
+            else:
+                vram_txt = f" (свободно {free_mb} МБ VRAM)" if free_mb >= 0 else ""
+                self.voice_gpu_info_lbl.setText(f"✓ GPU-ускорение NVIDIA CUDA + cuDNN 9 активно и готово{vram_txt}!")
+                self.voice_gpu_info_lbl.setStyleSheet(f"color: {ok_col}; font-weight: 600; font-size: 11px;")
+
+    def _download_cudnn9(self):
+        mdir = self.models_dir_edit.text().strip()
+        if mdir:
+            config.set("models_root_dir", mdir)
+        dlg = DownloadDialog(self, kind="cudnn9")
+        if dlg.start():
+            speech_engine.reset_cuda_cache()
+            speech_engine.unload_model()
+        self._refresh_voice_gpu_badge()
+
+    def _on_gain_slider_changed(self, val: int):
+        self.gain_lbl.setText(f"{tr('settings_voice_gain')} {val}%")
+        # Update runtime gain immediately so live mic test reflects slider movement in real time
+        config.data["stt_mic_gain"] = round(val / 100.0, 2)
+
+    def _on_out_dev_changed(self):
+        dev_id = self.out_dev_combo.currentData() or ""
+        config.data["audio_output_device"] = dev_id
+        sys_vol, _ = get_endpoint_volume_and_mute(dev_id)
+        if sys_vol is not None:
+            self.out_vol_slider.blockSignals(True)
+            self.out_vol_slider.setValue(max(0, min(100, sys_vol)))
+            self.out_vol_slider.blockSignals(False)
+            self.out_vol_lbl.setText(f"{tr('settings_audio_out_vol')} {sys_vol}%")
+            config.data["audio_output_volume"] = sys_vol
+
+    def _on_out_vol_changed(self, val: int):
+        self.out_vol_lbl.setText(f"{tr('settings_audio_out_vol')} {val}%")
+        config.data["audio_output_volume"] = int(val)
+        dev_id = self.out_dev_combo.currentData() or ""
+        set_endpoint_volume(dev_id, int(val))
+
+    def _test_audio_output(self):
+        config.data["audio_output_device"] = self.out_dev_combo.currentData() or ""
+        config.data["audio_output_volume"] = int(self.out_vol_slider.value())
+        sample = "Проверка звука." if config.get("ui_language", "ru") == "ru" else "Audio output test."
+        tts_service.toggle_speak(sample, lang_hint=config.get("ui_language", "ru"), tag="settings_test")
+
+    def _toggle_mic_test(self):
+        if self._mic_tester.is_recording:
+            self._stop_mic_test()
+        else:
+            dev_id = self.mic_combo.currentData() or ""
+            self.test_waveform.reset()
+            self.test_waveform.show()
+            if self._mic_tester.start_recording(test_only=True, device_id_override=dev_id):
+                self.test_mic_btn.setText(tr("settings_voice_test_stop"))
+            else:
+                self.test_waveform.hide()
+
+    def _restart_mic_test_if_active(self):
+        if self._mic_tester.is_recording:
+            self._stop_mic_test()
+            self._toggle_mic_test()
+
+    def _stop_mic_test(self):
+        if self._mic_tester.is_recording:
+            self._mic_tester.stop_recording(cancel=True)
+        self.test_mic_btn.setText(tr("settings_voice_test_btn"))
+        self.test_waveform.hide()
+
+    def _on_test_waveform(self, peaks: list, speech_active: bool):
+        self.test_waveform.push_samples(peaks, speech_active)
+
+    def reject(self):
+        self._stop_mic_test()
+        tts_service.stop()
+        config.data["stt_mic_gain"] = self._initial_gain
+        config.data["audio_output_device"] = self._initial_out_dev
+        config.data["audio_output_volume"] = self._initial_out_vol
+        if self._initial_sys_out_vol is not None:
+            set_endpoint_volume(self._initial_out_dev, self._initial_sys_out_vol)
+        super().reject()
+
+    def closeEvent(self, event):
+        self._stop_mic_test()
+        tts_service.stop()
+        super().closeEvent(event)
+
     def _browse_models_dir(self):
         cur = self.models_dir_edit.text().strip() or get_effective_models_root()
         chosen = QFileDialog.getExistingDirectory(self, "Папка хранения моделей NLLB и Whisper", cur)
@@ -962,23 +1615,89 @@ class SettingsDialog(QDialog):
             config.set("models_root_dir", chosen)
             self._update_voice_model_status()
 
+    def _refresh_settings_vram_label(self):
+        if not hasattr(self, "vram_live_info_lbl"):
+            return
+        from app.local_models import get_gpu_vram_stats_mb
+        stats = get_gpu_vram_stats_mb(max_age_sec=0.0)
+        dark = is_dark_mode()
+        if not stats or stats[2] <= 0:
+            self.vram_live_info_lbl.hide()
+            return
+        used_mb, free_mb, total_mb = stats
+        pct = int(round((used_mb / max(total_mb, 1)) * 100))
+        if pct >= 85:
+            col = "#ef4444"
+            icon = "🔥"
+        elif pct >= 70:
+            col = "#f59e0b" if dark else "#d97706"
+            icon = "⚠️"
+        else:
+            col = "#10b981" if dark else "#059669"
+            icon = "📊"
+        self.vram_live_info_lbl.setText(
+            f"{icon} Видеопамять GPU сейчас: занято {used_mb / 1024.0:.1f} из {total_mb / 1024.0:.1f} ГБ "
+            f"({pct}% • свободно {free_mb / 1024.0:.1f} ГБ)"
+        )
+        self.vram_live_info_lbl.setStyleSheet(f"color: {col}; font-weight: 700; font-size: 12px;")
+        self.vram_live_info_lbl.show()
+
+    def _after_vram_button_action(self, fallback_msg: str):
+        msg = fallback_msg
+        if self.parent() and hasattr(self.parent(), "_last_vram_clean_msg") and self.parent()._last_vram_clean_msg:
+            msg = self.parent()._last_vram_clean_msg
+        ok_col = "#059669" if not is_dark_mode() else "#10b981"
+        self.vram_action_status_lbl.setText(f"✓ {msg}")
+        self.vram_action_status_lbl.setStyleSheet(f"color: {ok_col}; font-weight: 700; font-size: 12px;")
+        self.vram_action_status_lbl.show()
+        self.lms_status_lbl.setText(f"✓ {msg}")
+        self.lms_status_lbl.setStyleSheet(f"color: {ok_col}; font-weight: bold;")
+        self._refresh_settings_vram_label()
+        self._refresh_voice_gpu_badge()
+        self.populate_local_models()
+
     def _on_free_vram(self):
         self.free_vram_clicked.emit()
-        self.lms_status_lbl.setText("✓ Видеопамять (VRAM) успешно освобождена.")
-        self.lms_status_lbl.setStyleSheet("color: #10b981; font-weight: bold;")
+        self._after_vram_button_action("Видеопамять (VRAM) переводчика освобождена.")
+
+    def _on_global_free_vram(self):
+        self.global_free_vram_clicked.emit()
+        self._after_vram_button_action("Глобальная очистка VRAM выполнена.")
 
     def _update_voice_model_status(self):
         tier = self.voice_model_combo.currentData() or "turbo"
+        dark = is_dark_mode()
+        p = get_palette(dark)
+        ok_col = "#059669" if not dark else "#10b981"
+        warn_col = "#d97706" if not dark else "#f59e0b"
         if is_whisper_model_complete(tier):
             self.voice_status_lbl.setText(tr("settings_voice_ready"))
-            self.voice_status_lbl.setStyleSheet("color: #10b981; font-weight: 600;")
+            self.voice_status_lbl.setStyleSheet(f"color: {ok_col}; font-weight: 600;")
             self.voice_dl_btn.setEnabled(False)
             self.voice_dl_btn.setText("✓ Скачана")
         else:
             self.voice_status_lbl.setText("Модель ещё не скачана на диск.")
-            self.voice_status_lbl.setStyleSheet("color: #f59e0b;")
+            self.voice_status_lbl.setStyleSheet(f"color: {warn_col};")
             self.voice_dl_btn.setEnabled(True)
             self.voice_dl_btn.setText(tr("settings_voice_download"))
+
+        if hasattr(self, "voice_model_hint_lbl"):
+            is_pk = tier == "parakeet_v3"
+            self.voice_model_hint_lbl.setText(tr("parakeet_hint_active") if is_pk else tr("whisper_hint_active"))
+            hint_bg = ("#172554" if dark else "#eff6ff") if is_pk else p["tool_bg"]
+            hint_fg = ("#93c5fd" if dark else "#1e40af") if is_pk else p["text_muted"]
+            hint_bdr = "#3b82f6" if is_pk else p["card_border"]
+            self.voice_model_hint_lbl.setStyleSheet(f"""
+                QLabel {{
+                    background-color: {hint_bg}; color: {hint_fg}; border: 1px solid {hint_bdr};
+                    border-radius: 6px; padding: 6px 8px; font-size: 11px;
+                }}
+            """)
+        if hasattr(self, "voice_dev_combo"):
+            is_pk = tier == "parakeet_v3"
+            self.voice_dev_combo.setEnabled(not is_pk)
+            self.voice_vram_combo.setEnabled((not is_pk) and self.voice_dev_combo.currentData() == "auto")
+            self._refresh_voice_gpu_badge()
 
     def _download_selected_voice_model(self):
         mdir = self.models_dir_edit.text().strip()
@@ -1004,24 +1723,38 @@ class SettingsDialog(QDialog):
         self.edit_hk_layout_trans.setKeySequence(QKeySequence("Ctrl+Shift+R"))
         self.edit_hk_ocr.setKeySequence(QKeySequence("Ctrl+Shift+S"))
         self.edit_hk_voice.setKeySequence(QKeySequence("Ctrl+Shift+M"))
+        self.edit_hk_gdict.setKeySequence(QKeySequence("Ctrl+Shift+Space"))
+        self.gdict_hk_edit.setKeySequence(QKeySequence("Ctrl+Shift+Space"))
         self.fix_layout_cb.setChecked(True)
 
     def populate_local_models(self):
         self.lms_model_combo.blockSignals(True)
         self.lms_model_combo.clear()
 
-        from app.local_models import get_all_local_models, get_active_lms_model, is_model_match
+        from app.local_models import get_all_local_models, get_active_lms_model, is_model_match, get_gpu_vram_stats_mb
         models = get_all_local_models()
         active_model = get_active_lms_model()
-        configured_model = config.get("lm_studio_model", "")
+        configured_model = (config.get("lm_studio_model", "") or "").strip()
+        configured_backend = (config.get("local_model_backend", "auto") or "auto").strip()
+        vram_stats = get_gpu_vram_stats_mb(max_age_sec=5.0)
+        hard_vram_bytes = int(vram_stats[2] * 0.88 * 1024 * 1024) if (vram_stats and vram_stats[2] > 0) else 0
+
+        # Item 0: Explicit Auto-select option so opening & saving Settings never overwrites "" with a random 27B model!
+        self.lms_model_combo.addItem(tr("settings_lms_model_auto"), {
+            "id": "",
+            "backend": "auto",
+            "url": "http://127.0.0.1:1234/v1",
+        })
 
         selected_idx = 0
         matched_cfg = False
-        for idx, m in enumerate(models):
+        for idx, m in enumerate(models, start=1):
             badge = "[LM Studio]" if m.get("backend") == "lmstudio" else "[Ollama]"
             vis_tag = " 📷" if m.get("is_vision") else ""
             sz_part = f" ({m['size_str']})" if m.get("size_str") else ""
             item_text = f"{badge} {m['name']}{sz_part}{vis_tag}"
+            if hard_vram_bytes > 0 and int(m.get("size_bytes", 0) or 0) > hard_vram_bytes:
+                item_text += " [⚠️ > VRAM]"
             if active_model and is_model_match(active_model, m["id"]):
                 item_text += " [В памяти]"
             self.lms_model_combo.addItem(item_text, m)
@@ -1031,10 +1764,10 @@ class SettingsDialog(QDialog):
 
         self.lms_model_combo.addItem(tr("settings_lms_model_manual"), {
             "id": "",
-            "backend": "auto",
+            "backend": "custom",
             "url": self.lms_url.text().strip() or "http://127.0.0.1:1234/v1",
         })
-        if not models:
+        if configured_backend == "custom" and not configured_model:
             selected_idx = self.lms_model_combo.count() - 1
 
         self.lms_model_combo.setCurrentIndex(selected_idx)
@@ -1053,12 +1786,13 @@ class SettingsDialog(QDialog):
 
     def refresh_local_models(self):
         self.lms_status_lbl.setText("Сканирование локальных моделей на всех дисках...")
-        self.lms_status_lbl.setStyleSheet("color: #38bdf8;")
+        self.lms_status_lbl.setStyleSheet("color: #0284c7;")
         QApplication.processEvents()
         self.populate_local_models()
-        count = max(0, self.lms_model_combo.count() - 1)
+        count = max(0, self.lms_model_combo.count() - 2)
+        ok_col = "#059669" if not is_dark_mode() else "#10b981"
         self.lms_status_lbl.setText(f"✓ Найдено локальных моделей: {count}")
-        self.lms_status_lbl.setStyleSheet("color: #10b981;")
+        self.lms_status_lbl.setStyleSheet(f"color: {ok_col};")
 
     def load_selected_model(self):
         data = self.lms_model_combo.currentData()
@@ -1067,7 +1801,7 @@ class SettingsDialog(QDialog):
         model_id = data.get("id", "")
         backend = data.get("backend", "auto")
         self.lms_status_lbl.setText(f"Запуск сервера и загрузка '{model_id or 'авто'}' в память...")
-        self.lms_status_lbl.setStyleSheet("color: #38bdf8;")
+        self.lms_status_lbl.setStyleSheet("color: #0284c7;")
         QApplication.processEvents()
 
         from app.local_models import ensure_model_ready
@@ -1075,8 +1809,11 @@ class SettingsDialog(QDialog):
         if ok:
             if eff_url:
                 self.lms_url.setText(eff_url)
+            ok_col = "#059669" if not is_dark_mode() else "#10b981"
             self.lms_status_lbl.setText(f"✓ {msg} ({eff_mod})")
-            self.lms_status_lbl.setStyleSheet("color: #10b981; font-weight: bold;")
+            self.lms_status_lbl.setStyleSheet(f"color: {ok_col}; font-weight: bold;")
+            self._refresh_settings_vram_label()
+            self.populate_local_models()
         else:
             self.lms_status_lbl.setText(f"✕ {msg}")
             self.lms_status_lbl.setStyleSheet("color: #ef4444; font-weight: bold;")
@@ -1085,34 +1822,37 @@ class SettingsDialog(QDialog):
         url = self.lms_url.text().strip()
         lmstudio_translator.base_url = url
         is_on, model, _ = lmstudio_translator.check_connection()
+        ok_col = "#059669" if not is_dark_mode() else "#10b981"
         if is_on:
             loaded_info = f", активна: {model}" if model else ""
             self.lms_status_lbl.setText(f"✓ Подключено к {lmstudio_translator.base_url}{loaded_info}")
-            self.lms_status_lbl.setStyleSheet("color: #10b981; font-weight: bold;")
+            self.lms_status_lbl.setStyleSheet(f"color: {ok_col}; font-weight: bold;")
         else:
             avail, b_lbl, m_lbl = lmstudio_translator.get_offline_ready_summary()
             if avail and self.auto_start_lms_cb.isChecked():
                 self.lms_status_lbl.setText(f"💤 Сервер спит, но модель [{b_lbl}] {m_lbl} найдена на диске и запустится автоматически при переводе!")
-                self.lms_status_lbl.setStyleSheet("color: #38bdf8; font-weight: 600;")
+                self.lms_status_lbl.setStyleSheet("color: #0284c7; font-weight: 600;")
             else:
                 self.lms_status_lbl.setText(f"✕ Сервер пока не запущен ({url}). Нажмите «Запустить сервер».")
-                self.lms_status_lbl.setStyleSheet("color: #f59e0b; font-weight: bold;")
+                self.lms_status_lbl.setStyleSheet("color: #d97706; font-weight: bold;")
 
     def start_lms(self):
         self.load_selected_model()
 
     def save_settings(self):
+        self._stop_mic_test()
         data = self.lms_model_combo.currentData() or {}
         config.set("lm_studio_model", data.get("id", ""))
         config.set("local_model_backend", data.get("backend", "auto"))
         config.set("auto_start_local_server", self.auto_start_lms_cb.isChecked())
         config.set("lm_studio_url", self.lms_url.text().strip())
 
-        # Storage & VRAM
         mdir = self.models_dir_edit.text().strip()
         old_mdir = config.get("models_root_dir", "")
         config.set("models_root_dir", mdir)
         config.set("vram_timeout_minutes", int(self.vram_combo.currentData() or 0))
+        cap_val = self.vram_cap_combo.currentData()
+        config.set("llm_max_vram_pct", int(cap_val) if cap_val is not None else 80)
 
         # Voice
         old_stt = config.get("stt_model_size", "turbo")
@@ -1125,9 +1865,28 @@ class SettingsDialog(QDialog):
         config.set("stt_device", new_stt_dev)
         config.set("stt_min_free_vram_mb", new_stt_vram)
         config.set("stt_mic_device", self.mic_combo.currentData() or "")
+        config.set("stt_mic_gain", round(self.gain_slider.value() / 100.0, 2))
+        config.set("audio_output_device", self.out_dev_combo.currentData() or "")
+        config.set("audio_output_volume", int(self.out_vol_slider.value()))
+        config.set("stt_mute_output_on_record", self.mute_on_rec_cb.isChecked())
+        config.set("stt_noise_filter", self.voice_noise_cb.isChecked())
+        config.set("stt_agc", self.voice_agc_cb.isChecked())
+        config.set("stt_hotwords", self.voice_hotwords_edit.text().strip())
         config.set("stt_auto_stop_silence", self.voice_autostop_cb.isChecked())
         config.set("stt_live_preview", self.voice_live_cb.isChecked())
         config.set("stt_auto_translate", self.voice_autotran_cb.isChecked())
+        config.set("global_dictate_autostop", bool(self.gdict_mode_combo.currentData()))
+        config.set("global_dictate_method", self.gdict_method_combo.currentData() or "unicode")
+        config.set("global_dictate_keep_open", self.gdict_keep_open_cb.isChecked())
+        config.set("voice_commands_enabled", self.voice_commands_cb.isChecked())
+        config.set("auto_newline_after_heading", self.auto_nl_heading_cb.isChecked())
+        config.set("voice_command_trigger", self.vcmd_trigger_edit.text().strip())
+        saved_phrases = {}
+        for act_key, ed in self.vcmd_phrase_edits.items():
+            val = ed.text().strip()
+            if val:
+                saved_phrases[act_key] = val
+        config.set("voice_command_phrases", saved_phrases)
         if old_stt != new_stt or old_stt_dev != new_stt_dev or old_stt_vram != new_stt_vram or old_mdir != mdir:
             speech_engine.unload_model()
 
@@ -1136,7 +1895,7 @@ class SettingsDialog(QDialog):
         new_dev = self.device_combo.currentData()
         config.set("device", new_dev)
         config.set("proxy", self.proxy_edit.text().strip())
-        config.set("minimize_to_tray", self.min_to_tray_cb.isChecked())
+        config.set("minimize_to_tray", bool(self.close_action_combo.currentData()))
         config.set("start_minimized", self.start_min_cb.isChecked())
         config.set("ui_language", self.ui_lang_combo.currentData() or "ru")
         set_windows_autostart(self.win_autostart_cb.isChecked())
@@ -1152,6 +1911,7 @@ class SettingsDialog(QDialog):
             (self.edit_hk_layout_trans, "hotkey_layout_translate"),
             (self.edit_hk_ocr, "hotkey_ocr"),
             (self.edit_hk_voice, "hotkey_voice"),
+            (self.edit_hk_gdict, "hotkey_global_dictate"),
         ):
             seq = edit_w.keySequence().toString()
             if seq:
@@ -1173,8 +1933,8 @@ class SearchableLanguageComboBox(QComboBox):
         self.is_source = is_source
         self.setEditable(True)
         self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.setMinimumWidth(160)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(140)
+        make_compact_combo(self, 10)
         self.setMaxVisibleItems(18)
 
         le = self.lineEdit()
@@ -1187,19 +1947,28 @@ class SearchableLanguageComboBox(QComboBox):
         self.completer.setFilterMode(Qt.MatchFlag.MatchContains)
         self.completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        comp_lv = HoverListView()
+        comp_lv.setItemDelegate(ComboHoverDelegate(comp_lv))
+        self.completer.setPopup(comp_lv)
         self.setCompleter(self.completer)
         self.completer.activated.connect(self._on_completer_activated)
 
-        self.completer.popup().setStyleSheet("""
-            QListView {
-                background-color: #161922; color: #e2e8f0; border: 1px solid #3b82f6;
-                border-radius: 6px; padding: 4px; outline: none; font-size: 12px;
-            }
-            QListView::item { min-height: 24px; padding: 3px 8px; border-radius: 4px; }
-            QListView::item:hover { background-color: #212636; }
-            QListView::item:selected { background-color: #2563eb; color: #ffffff; }
-        """)
+        self.apply_popup_theme()
         self.populate_items()
+
+    def apply_popup_theme(self):
+        p = get_palette(is_dark_mode())
+        self.completer.popup().setStyleSheet(f"""
+            QListView {{
+                background-color: {p['card_bg']};
+                color: {p['text_main']};
+                border: 1px solid #3b82f6;
+                border-radius: 6px;
+                padding: 3px;
+                outline: none;
+                font-size: 12px;
+            }}
+        """)
 
     def eventFilter(self, obj, event):
         if obj == self.lineEdit():
@@ -1301,14 +2070,19 @@ class SearchableLanguageComboBox(QComboBox):
 
 class MainWindow(QMainWindow):
     ui_language_changed = pyqtSignal()
+    theme_changed = pyqtSignal()
     hotkeys_changed = pyqtSignal()
     free_vram_requested = pyqtSignal()
+    global_free_vram_requested = pyqtSignal()
+    global_dictate_hud_requested = pyqtSignal()
+    exit_app_requested = pyqtSignal()
+    _vram_stats_ready = pyqtSignal(int, int, int)
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(tr("app_title"))
-        self.resize(1040, 700)
-        self.setMinimumSize(760, 500)
+        self.setWindowTitle(format_app_window_title())
+        self.resize(1080, 720)
+        self.setMinimumSize(780, 520)
 
         self.current_req_id = 0
         self.nllb_worker: Optional[NllbWorker] = None
@@ -1318,25 +2092,37 @@ class MainWindow(QMainWindow):
         self.active_workers_count = 0
         self.downloader_checker = ModelDownloader()
         self._gpu_name = get_gpu_display_name()
+        self._last_vram_clean_msg: str = ""
+        self._vram_stats: Optional[tuple] = None
+        self._vram_poll_busy: bool = False
+        self._vram_stats_ready.connect(self._on_vram_stats_updated)
 
-        # Undo state for keyboard layout auto-fix
         self._last_pre_layout_text: Optional[str] = None
         self._suppress_layout_autofix_once: bool = False
 
-        # Voice dictation controller & prefix preservation
         self.voice_controller = VoiceInputController(self)
-        self._voice_prefix_text: str = ""
+        self._voice_before_cursor: str = ""
+        self._voice_after_cursor: str = ""
+        self._voice_orig_cursor_pos: int = 0
         self._connect_voice_signals()
+        tts_service.state_changed.connect(self._on_tts_state_changed)
 
-        self.apply_theme()
         self.init_ui()
+        self.apply_theme()
         self.update_lang_buttons_ui()
         self.check_backends_status()
+
+        self._vram_poll_timer = QTimer(self)
+        self._vram_poll_timer.setInterval(8000)
+        self._vram_poll_timer.timeout.connect(self._poll_vram_async)
+        self._vram_poll_timer.start()
+        self._poll_vram_async(force_fresh=True)
 
     def _connect_voice_signals(self):
         vc = self.voice_controller
         vc.recording_started.connect(self._on_voice_started)
         vc.level_updated.connect(self._on_voice_level)
+        vc.waveform_updated.connect(self._on_voice_waveform)
         vc.partial_transcript.connect(self._on_voice_partial)
         vc.transcribing_final.connect(self._on_voice_transcribing_final)
         vc.final_transcript.connect(self._on_voice_final)
@@ -1349,99 +2135,110 @@ class MainWindow(QMainWindow):
             self.hide()
         else:
             event.accept()
+            self.exit_app_requested.emit()
+
+    def toggle_theme(self):
+        """Instant on-the-fly Dark <-> Light theme switch (button to the right of Settings gear)."""
+        new_dark = not is_dark_mode()
+        config.set("dark_mode", new_dark)
+        self.apply_theme()
+        self.update_lang_buttons_ui()
+        self.check_backends_status()
+        self.theme_changed.emit()
 
     def apply_theme(self):
-        self.setStyleSheet("""
-            QMainWindow { background-color: #0f1117; }
-            QWidget {
-                color: #e2e8f0;
-                font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
-            }
-            QFrame#card {
-                background-color: #171923;
-                border: 1px solid #262a36;
-                border-radius: 10px;
-            }
-            QTextEdit {
-                background-color: #10121a;
-                color: #f1f5f9;
-                border: 1px solid #262a36;
-                border-radius: 8px;
-                padding: 10px;
-                font-size: 14px;
-                line-height: 1.5;
-            }
-            QTextEdit:focus { border: 1px solid #3b82f6; }
-            QComboBox {
-                background-color: #1a1d27;
-                color: #f1f5f9;
-                border: 1px solid #33394b;
-                border-radius: 6px;
-                padding: 4px 6px;
-                font-size: 12px;
-                font-weight: 500;
-            }
-            QComboBox:hover { border-color: #475569; }
-            QComboBox:focus, QComboBox:focus-within { border: 1px solid #3b82f6; }
-            QComboBox QLineEdit {
-                background: transparent; color: #f1f5f9; border: none;
-                font-size: 12px; font-weight: 500; padding: 2px 4px;
-            }
-            QComboBox::drop-down {
-                subcontrol-origin: padding; subcontrol-position: top right;
-                width: 22px; border-left: none;
-            }
-            QComboBox::down-arrow {
-                border-left: 4px solid transparent; border-right: 4px solid transparent;
-                border-top: 5px solid #94a3b8; margin-right: 6px;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #161922; color: #e2e8f0;
-                selection-background-color: #2563eb; selection-color: #ffffff;
-                border: 1px solid #3b82f6; padding: 4px; outline: none; font-size: 12px;
-            }
-            QPushButton#actionBtn {
-                background-color: #2563eb; color: white; border: none;
-                border-radius: 6px; padding: 7px 16px; font-weight: 600; font-size: 13px;
-            }
-            QPushButton#actionBtn:hover { background-color: #1d4ed8; }
-            QPushButton#toolBtn {
-                background-color: #1f2330; color: #cbd5e1;
-                border: 1px solid #33394b; border-radius: 6px;
-                padding: 5px 10px; font-size: 12px; font-weight: 500;
-            }
-            QPushButton#toolBtn:hover { background-color: #2d3345; color: #ffffff; }
-            QPushButton#micBtnIdle {
-                background-color: #1b2838; color: #38bdf8;
-                border: 1px solid #0284c7; border-radius: 6px;
-                padding: 5px 11px; font-size: 12px; font-weight: 600;
-            }
-            QPushButton#micBtnIdle:hover { background-color: #0c4a6e; color: #ffffff; }
-            QPushButton#micBtnRec {
-                background-color: #991b1b; color: #ffffff;
-                border: 1px solid #ef4444; border-radius: 6px;
-                padding: 5px 11px; font-size: 12px; font-weight: bold;
-            }
-            QPushButton#micBtnRec:hover { background-color: #b91c1c; }
-            QStatusBar {
-                background-color: #12141c; color: #94a3b8; border-top: 1px solid #202431;
-            }
-            QMessageBox {
-                background-color: #16181f; color: #f1f5f9;
-            }
-            QMessageBox QLabel {
-                color: #f1f5f9; font-size: 13px; background: transparent;
-            }
-            QMessageBox QPushButton {
-                background-color: #2563eb; color: #ffffff; border: 1px solid #3b82f6;
-                border-radius: 6px; padding: 6px 18px; min-width: 80px; font-weight: 600;
-            }
-            QMessageBox QPushButton:hover { background-color: #1d4ed8; }
-            QToolTip {
-                background-color: #1e293b; color: #f8fafc; border: 1px solid #3b82f6;
-                border-radius: 5px; padding: 5px 8px; font-size: 12px;
-            }
-        """)
+        dark = is_dark_mode()
+        p = get_palette(dark)
+        self.setStyleSheet(get_main_window_qss(dark))
+
+        if hasattr(self, "app_title_lbl"):
+            self.app_title_lbl.setStyleSheet(f"font-size: 16px; font-weight: bold; color: {p['text_main']};")
+        if hasattr(self, "version_badge_lbl"):
+            v_bg = "#1e293b" if dark else "#e2e8f0"
+            v_fg = "#93c5fd" if dark else "#334155"
+            v_bdr = "#334155" if dark else "#cbd5e1"
+            self.version_badge_lbl.setStyleSheet(f"""
+                QLabel {{
+                    background-color: {v_bg}; color: {v_fg}; border: 1px solid {v_bdr};
+                    border-radius: 5px; padding: 2px 7px; font-size: 11px; font-weight: 700;
+                }}
+            """)
+
+        if hasattr(self, "theme_btn"):
+            self.theme_btn.setText("☀️" if dark else "🌙")
+            self.theme_btn.setToolTip(tr("theme_light_tip") if dark else tr("theme_dark_tip"))
+        if hasattr(self, "top_vram_btn"):
+            self._style_top_vram_btn()
+
+        for btn in getattr(self, "_mode_btns", ()):
+            btn.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: {p['tab_bg']}; color: {p['tab_text']};
+                    border: 1px solid {p['card_border']}; border-radius: 7px;
+                    padding: 6px 14px; font-size: 12px; font-weight: 600;
+                }}
+                QPushButton:checked {{
+                    background-color: #2563eb; color: #ffffff; border: 1px solid #3b82f6;
+                }}
+                QPushButton:hover:!checked {{
+                    background-color: {p['tab_hover']}; color: {p['text_main']};
+                }}
+            """)
+
+        if hasattr(self, "banner_frame"):
+            self.banner_frame.setStyleSheet(f"""
+                QFrame {{
+                    background-color: {p['banner_bg']}; border: 1px solid {p['banner_border']};
+                    border-radius: 8px; padding: 5px 12px;
+                }}
+            """)
+            self.banner_text.setStyleSheet(f"color: {p['banner_text']}; font-size: 12px; font-weight: 500;")
+
+        if hasattr(self, "src_title_lbl"):
+            self.src_title_lbl.setStyleSheet(f"font-weight: 600; color: {p['text_main']}; font-size: 12px;")
+            self.char_count_lbl.setStyleSheet(f"color: {p['text_dim']}; font-size: 11px;")
+
+        if hasattr(self, "splitter"):
+            self.splitter.setStyleSheet(f"QSplitter::handle {{ background-color: {p['card_border']}; width: 5px; border-radius: 2px; }}")
+
+        if hasattr(self, "btn_rec_autostop"):
+            self.btn_rec_autostop.apply_style()
+            self.btn_rec_manual.apply_style()
+            self._style_voice_autotran_pill()
+
+        if hasattr(self, "voice_bar_frame"):
+            vb_bg = "#131824" if dark else "#ffffff"
+            vb_bdr = "#2e3a52" if dark else "#cbd5e1"
+            self.voice_bar_frame.setStyleSheet(f"""
+                QFrame#voiceBar {{
+                    background-color: {vb_bg}; border: 1px solid {vb_bdr};
+                    border-radius: 9px;
+                }}
+            """)
+            self.voice_timer_lbl.setStyleSheet(f"color: {p['text_main']}; font-size: 14px; font-weight: 800; border: none; background: transparent;")
+            self.voice_sub_lbl.setStyleSheet("color: #dc2626; font-size: 10px; font-weight: 600; border: none; background: transparent;")
+            self.voice_gain_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: transparent; color: {p['text_sub']}; border: none;
+                    font-size: 11px; font-weight: 600; padding: 1px 3px;
+                }}
+                QPushButton:hover {{ color: #2563eb; }}
+            """)
+            self.voice_waveform.update()
+            self.voice_vu_meter.update()
+
+        if hasattr(self, "layout_undo_frame"):
+            self.layout_undo_frame.setStyleSheet(f"""
+                QFrame#undoBar {{
+                    background-color: {p['undo_bg']}; border: 1px solid {p['undo_border']};
+                    border-radius: 7px; padding: 3px 8px;
+                }}
+            """)
+            self.layout_undo_lbl.setStyleSheet(f"color: {p['undo_text']}; font-size: 11px; border: none;")
+
+        if hasattr(self, "src_combo"):
+            self.src_combo.apply_popup_theme()
+            self.tgt_combo.apply_popup_theme()
 
     def init_ui(self):
         central_widget = QWidget(self)
@@ -1454,27 +2251,20 @@ class MainWindow(QMainWindow):
         top_bar = QHBoxLayout()
         top_bar.setSpacing(8)
 
-        title_lbl = QLabel("🌐 Local Translator", self)
-        title_lbl.setStyleSheet("font-size: 16px; font-weight: bold; color: #f8fafc;")
-        top_bar.addWidget(title_lbl)
-        top_bar.addSpacing(8)
+        self.app_title_lbl = QLabel("🌐 Local Translator", self)
+        top_bar.addWidget(self.app_title_lbl)
+        self.version_badge_lbl = QLabel(f"v{APP_VERSION}", self)
+        self.version_badge_lbl.setToolTip(f"Local Translator Build v{APP_VERSION}")
+        top_bar.addWidget(self.version_badge_lbl)
+        top_bar.addSpacing(6)
 
         self.btn_mode_nllb = QPushButton(tr("mode_nllb"), self)
         self.btn_mode_lms = QPushButton(tr("mode_lms"), self)
         self.btn_mode_compare = QPushButton(tr("mode_compare"), self)
+        self._mode_btns = (self.btn_mode_nllb, self.btn_mode_lms, self.btn_mode_compare)
 
-        for btn in (self.btn_mode_nllb, self.btn_mode_lms, self.btn_mode_compare):
+        for btn in self._mode_btns:
             btn.setCheckable(True)
-            btn.setStyleSheet("""
-                QPushButton {
-                    background-color: #1a1d27; color: #94a3b8; border: 1px solid #2b3142;
-                    border-radius: 7px; padding: 6px 14px; font-size: 12px; font-weight: 600;
-                }
-                QPushButton:checked {
-                    background-color: #2563eb; color: white; border: 1px solid #3b82f6;
-                }
-                QPushButton:hover:!checked { background-color: #242938; color: #cbd5e1; }
-            """)
 
         self.btn_mode_nllb.clicked.connect(lambda: self.set_engine_mode("nllb"))
         self.btn_mode_lms.clicked.connect(lambda: self.set_engine_mode("lmstudio"))
@@ -1490,6 +2280,13 @@ class MainWindow(QMainWindow):
         self.translate_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.translate_btn.clicked.connect(self.trigger_translation)
         top_bar.addWidget(self.translate_btn)
+
+        self.top_vram_btn = QPushButton("🔥 VRAM", self)
+        self.top_vram_btn.setMinimumHeight(32)
+        self.top_vram_btn.setToolTip(tr("top_global_vram_tip"))
+        self.top_vram_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.top_vram_btn.clicked.connect(self.global_free_vram_requested.emit)
+        top_bar.addWidget(self.top_vram_btn)
 
         self.wizard_btn = QPushButton("🪄", self)
         self.wizard_btn.setObjectName("toolBtn")
@@ -1507,21 +2304,22 @@ class MainWindow(QMainWindow):
         self.settings_btn.clicked.connect(self.open_settings)
         top_bar.addWidget(self.settings_btn)
 
+        # Theme Toggle Icon to the right of Settings gear!
+        self.theme_btn = QPushButton("☀️" if is_dark_mode() else "🌙", self)
+        self.theme_btn.setObjectName("toolBtn")
+        self.theme_btn.setFixedSize(36, 32)
+        self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_btn.clicked.connect(self.toggle_theme)
+        top_bar.addWidget(self.theme_btn)
+
         main_layout.addLayout(top_bar)
 
         # 2. Missing NLLB Banner
         self.banner_frame = QFrame(self)
-        self.banner_frame.setStyleSheet("""
-            QFrame {
-                background-color: #1e1b4b; border: 1px solid #4338ca;
-                border-radius: 8px; padding: 5px 12px;
-            }
-        """)
         banner_layout = QHBoxLayout(self.banner_frame)
         banner_layout.setContentsMargins(8, 3, 8, 3)
         banner_layout.addWidget(QLabel("⚠️", self))
         self.banner_text = QLabel(tr("banner_missing"), self)
-        self.banner_text.setStyleSheet("color: #c7d2fe; font-size: 12px; font-weight: 500;")
         banner_layout.addWidget(self.banner_text)
         banner_layout.addStretch()
 
@@ -1584,43 +2382,48 @@ class MainWindow(QMainWindow):
         lang_bar.addSpacing(4)
         self.auto_trans_cb = QCheckBox(tr("translate_on_type"), self)
         self.auto_trans_cb.setChecked(False)
-        self.auto_trans_cb.setStyleSheet("color: #94a3b8; font-size: 12px;")
         lang_bar.addWidget(self.auto_trans_cb)
         main_layout.addLayout(lang_bar)
 
         # 4. Central Splitter
         self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        self.splitter.setStyleSheet("QSplitter::handle { background-color: #262a36; width: 5px; border-radius: 2px; }")
 
-        # --- Left: Source Card (2-row clean header so buttons NEVER clip!) ---
+        # --- Left: Source Card ---
         src_card = QFrame(self)
         src_card.setObjectName("card")
         src_layout = QVBoxLayout(src_card)
         src_layout.setContentsMargins(12, 10, 12, 10)
         src_layout.setSpacing(6)
 
-        # Header Row 1: Title & Char/Word Counter
         src_title_row = QHBoxLayout()
+        src_title_row.setSpacing(8)
         self.src_title_lbl = QLabel(tr("source_title"), self)
-        self.src_title_lbl.setStyleSheet("font-weight: 600; color: #e2e8f0; font-size: 12px;")
         src_title_row.addWidget(self.src_title_lbl)
+
+        # Explicit GUI toggle pill for automatic translation right after voice dictation!
+        self.voice_autotran_btn = QPushButton("", self)
+        self.voice_autotran_btn.setCheckable(True)
+        self.voice_autotran_btn.setChecked(bool(config.get("stt_auto_translate", True)))
+        self.voice_autotran_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.voice_autotran_btn.setToolTip(tr("voice_autotran_tip"))
+        self.voice_autotran_btn.clicked.connect(self._on_toggle_voice_autotran)
+        src_title_row.addWidget(self.voice_autotran_btn)
+
         src_title_row.addStretch()
         self.char_count_lbl = QLabel(tr("chars_words").format(chars=0, words=0), self)
-        self.char_count_lbl.setStyleSheet("color: #64748b; font-size: 11px;")
         src_title_row.addWidget(self.char_count_lbl)
         src_layout.addLayout(src_title_row)
 
-        # Header Row 2: Spacious Action Toolbar (Voice, Paste, Screen OCR, Layout, Clear)
         src_tools_row = QHBoxLayout()
         src_tools_row.setSpacing(5)
 
-        self.mic_btn = QPushButton(f"🎤 {tr('mic_btn')}", self)
-        self.mic_btn.setObjectName("micBtnIdle")
-        self.mic_btn.setToolTip(tr("mic_btn_tip"))
-        self.mic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.mic_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-        self.mic_btn.clicked.connect(self.toggle_voice_input)
-        src_tools_row.addWidget(self.mic_btn)
+        self.mic_stop_btn = QPushButton(f"⏹ {tr('mic_btn_stop')}", self)
+        self.mic_stop_btn.setObjectName("micBtnRec")
+        self.mic_stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mic_stop_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.mic_stop_btn.clicked.connect(lambda: self.voice_controller.stop_recording(cancel=False))
+        self.mic_stop_btn.hide()
+        src_tools_row.addWidget(self.mic_stop_btn)
 
         self.paste_btn = QPushButton(f"📋 {tr('paste_btn')}", self)
         self.paste_btn.setObjectName("toolBtn")
@@ -1645,6 +2448,20 @@ class MainWindow(QMainWindow):
         self.layout_btn.clicked.connect(self.toggle_source_layout)
         src_tools_row.addWidget(self.layout_btn)
 
+        self.src_tts_btn = QPushButton("🔊", self)
+        self.src_tts_btn.setObjectName("toolBtn")
+        self.src_tts_btn.setFixedWidth(34)
+        self.src_tts_btn.setToolTip(tr("tts_listen_tip"))
+        self.src_tts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.src_tts_btn.clicked.connect(
+            lambda: tts_service.toggle_speak(
+                self.src_text.toPlainText(),
+                lang_hint=self.src_combo.currentData() or "auto",
+                tag="src",
+            )
+        )
+        src_tools_row.addWidget(self.src_tts_btn)
+
         src_tools_row.addStretch()
 
         self.clear_btn = QPushButton(f"✕ {tr('clear_btn')}", self)
@@ -1655,67 +2472,101 @@ class MainWindow(QMainWindow):
         src_tools_row.addWidget(self.clear_btn)
         src_layout.addLayout(src_tools_row)
 
-        # Live Voice Dictation Status & Level Meter Bar (Smartphone style, shown while recording)
-        self.voice_bar_frame = QFrame(self)
-        self.voice_bar_frame.setStyleSheet("""
-            QFrame {
-                background-color: #1e1624; border: 1px solid #be123c;
-                border-radius: 7px; padding: 4px 8px;
-            }
-        """)
-        vb_layout = QHBoxLayout(self.voice_bar_frame)
-        vb_layout.setContentsMargins(6, 3, 6, 3)
-        vb_layout.setSpacing(8)
-        self.voice_status_lbl = QLabel("🔴 0:00 • Слушаю...", self)
-        self.voice_status_lbl.setStyleSheet("color: #fda4af; font-size: 12px; font-weight: 600; border: none;")
-        vb_layout.addWidget(self.voice_status_lbl)
+        # Two Separate Voice Recording Start Buttons (Auto-stop vs Continuous Manual) + Quick Voice Gear!
+        voice_launch_row = QHBoxLayout()
+        voice_launch_row.setSpacing(6)
 
-        self.voice_level_bar = QProgressBar(self)
-        self.voice_level_bar.setRange(0, 100)
-        self.voice_level_bar.setValue(0)
-        self.voice_level_bar.setTextVisible(False)
-        self.voice_level_bar.setFixedHeight(8)
-        self.voice_level_bar.setMaximumWidth(110)
-        self.voice_level_bar.setStyleSheet("""
-            QProgressBar { background-color: #2d1f36; border: none; border-radius: 4px; }
-            QProgressBar::chunk { background-color: #10b981; border-radius: 4px; }
-        """)
-        vb_layout.addWidget(self.voice_level_bar)
-        vb_layout.addStretch()
+        self.btn_rec_autostop = VoiceLaunchCardButton(variant="autostop", parent=self)
+        self.btn_rec_autostop.setToolTip(tr("mic_btn_tip"))
+        self.btn_rec_autostop.clicked.connect(lambda: self.start_or_stop_voice_mode(auto_stop=True))
+        voice_launch_row.addWidget(self.btn_rec_autostop, 1)
+
+        self.btn_rec_manual = VoiceLaunchCardButton(variant="manual", parent=self)
+        self.btn_rec_manual.setToolTip("Непрерывная запись речи без автоостановки на паузах — до нажатия «Стоп»")
+        self.btn_rec_manual.clicked.connect(lambda: self.start_or_stop_voice_mode(auto_stop=False))
+        voice_launch_row.addWidget(self.btn_rec_manual, 1)
+
+        self.btn_doc_hud = QPushButton(tr("voice_to_doc_btn"), self)
+        self.btn_doc_hud.setObjectName("toolBtn")
+        self.btn_doc_hud.setFixedHeight(48)
+        self.btn_doc_hud.setCursor(Qt.CursorShape.PointingHandCursor)
+        hk_disp = pynput_to_qt(config.get("hotkey_global_dictate", "<ctrl>+<shift>+<space>"))
+        self.btn_doc_hud.setToolTip(tr("voice_to_doc_tip").format(hk=hk_disp))
+        self.btn_doc_hud.clicked.connect(self.global_dictate_hud_requested.emit)
+        voice_launch_row.addWidget(self.btn_doc_hud)
+
+        self.voice_cfg_btn = QPushButton("⚙", self)
+        self.voice_cfg_btn.setObjectName("toolBtn")
+        self.voice_cfg_btn.setFixedSize(34, 48)
+        self.voice_cfg_btn.setToolTip("Настройки микрофона, громкости, GPU и словаря терминов")
+        self.voice_cfg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.voice_cfg_btn.clicked.connect(lambda: self.open_settings(scroll_to_voice=True))
+        voice_launch_row.addWidget(self.voice_cfg_btn)
+
+        src_layout.addLayout(voice_launch_row)
+
+        # Active Recording Panel — Adobe Audition Waveform + Red Playhead + VU Meter + Gain!
+        self.voice_bar_frame = QFrame(self)
+        self.voice_bar_frame.setObjectName("voiceBar")
+        vb_layout = QHBoxLayout(self.voice_bar_frame)
+        vb_layout.setContentsMargins(10, 6, 8, 6)
+        vb_layout.setSpacing(10)
+
+        vb_left = QVBoxLayout()
+        vb_left.setContentsMargins(0, 0, 0, 0)
+        vb_left.setSpacing(1)
+        self.voice_timer_lbl = QLabel("🔴 0:00,0", self)
+        self.voice_timer_lbl.setMinimumWidth(78)
+        self.voice_sub_lbl = QLabel(tr("voice_recording_now"), self)
+        vb_left.addWidget(self.voice_timer_lbl)
+        vb_left.addWidget(self.voice_sub_lbl)
+        vb_layout.addLayout(vb_left)
+
+        self.voice_waveform = AudioWaveformWidget(bar_count=148, height=46, parent=self)
+        vb_layout.addWidget(self.voice_waveform, 1)
+
+        vb_right = QVBoxLayout()
+        vb_right.setContentsMargins(0, 2, 0, 0)
+        vb_right.setSpacing(2)
+        self.voice_vu_meter = VuLevelMeterWidget(segments=8, parent=self)
+        vb_right.addWidget(self.voice_vu_meter, 0, Qt.AlignmentFlag.AlignCenter)
+
+        self.voice_gain_btn = QPushButton("🔊 100%", self)
+        self.voice_gain_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.voice_gain_btn.setToolTip("Усиление микрофона • Крутите колесо мыши (±10%) или нажмите для настройки")
+        self.voice_gain_btn.installEventFilter(self)
+        self.voice_gain_btn.clicked.connect(self._show_quick_gain_popup)
+        vb_right.addWidget(self.voice_gain_btn, 0, Qt.AlignmentFlag.AlignCenter)
+        vb_layout.addLayout(vb_right)
 
         self.voice_cancel_btn = QPushButton("✕", self)
-        self.voice_cancel_btn.setFixedSize(22, 22)
-        self.voice_cancel_btn.setToolTip("Отменить запись")
+        self.voice_cancel_btn.setFixedSize(24, 24)
+        self.voice_cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.voice_cancel_btn.setToolTip("Отменить запись без вставки текста")
         self.voice_cancel_btn.setStyleSheet("""
-            QPushButton { background: transparent; color: #fda4af; border: none; font-weight: bold; }
-            QPushButton:hover { color: white; }
+            QPushButton { background: transparent; color: #ef4444; border: none; font-size: 14px; font-weight: bold; }
+            QPushButton:hover { color: #b91c1c; background-color: rgba(239, 68, 68, 0.14); border-radius: 5px; }
         """)
         self.voice_cancel_btn.clicked.connect(lambda: self.voice_controller.stop_recording(cancel=True))
         vb_layout.addWidget(self.voice_cancel_btn)
         self.voice_bar_frame.hide()
         src_layout.addWidget(self.voice_bar_frame)
 
-        # Layout Auto-Fix Undo Banner (never lose original text!)
+        # Layout Auto-Fix Undo Banner
         self.layout_undo_frame = QFrame(self)
-        self.layout_undo_frame.setStyleSheet("""
-            QFrame {
-                background-color: #132337; border: 1px solid #0284c7;
-                border-radius: 7px; padding: 3px 8px;
-            }
-        """)
+        self.layout_undo_frame.setObjectName("undoBar")
         lu_layout = QHBoxLayout(self.layout_undo_frame)
         lu_layout.setContentsMargins(6, 2, 6, 2)
         self.layout_undo_lbl = QLabel("", self)
-        self.layout_undo_lbl.setStyleSheet("color: #7dd3fc; font-size: 11px; border: none;")
         lu_layout.addWidget(self.layout_undo_lbl, 1)
         self.layout_undo_btn = QPushButton(tr("layout_undo_btn"), self)
         self.layout_undo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.layout_undo_btn.setStyleSheet("""
             QPushButton {
-                background-color: #0369a1; color: white; border: none;
+                background-color: #0284c7; color: white; border: none;
                 border-radius: 4px; padding: 3px 10px; font-size: 11px; font-weight: 600;
             }
-            QPushButton:hover { background-color: #0284c7; }
+            QPushButton:hover { background-color: #0369a1; }
         """)
         self.layout_undo_btn.clicked.connect(self.undo_layout_autofix)
         lu_layout.addWidget(self.layout_undo_btn)
@@ -1751,6 +2602,20 @@ class MainWindow(QMainWindow):
         self.single_lat_lbl.setStyleSheet("color: #10b981; font-weight: bold; font-size: 12px;")
         single_header.addWidget(self.single_lat_lbl)
 
+        self.single_tts_btn = QPushButton("🔊", self)
+        self.single_tts_btn.setObjectName("toolBtn")
+        self.single_tts_btn.setFixedWidth(34)
+        self.single_tts_btn.setToolTip(tr("tts_listen_tip"))
+        self.single_tts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.single_tts_btn.clicked.connect(
+            lambda: tts_service.toggle_speak(
+                self.single_text.toPlainText(),
+                lang_hint=self.tgt_combo.currentData() or "auto",
+                tag="single",
+            )
+        )
+        single_header.addWidget(self.single_tts_btn)
+
         self.single_copy_btn = QPushButton(tr("copy_btn"), self)
         self.single_copy_btn.setObjectName("toolBtn")
         self.single_copy_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -1764,13 +2629,12 @@ class MainWindow(QMainWindow):
         single_layout.addWidget(self.single_text)
         self.target_layout.addWidget(self.single_card)
 
-        # Compare Mode (NLLB vs Local LLM)
+        # Compare Mode
         self.compare_widget = QWidget(self)
         compare_layout = QHBoxLayout(self.compare_widget)
         compare_layout.setContentsMargins(0, 0, 0, 0)
         compare_layout.setSpacing(10)
 
-        # Compare Card 1: NLLB
         nllb_card = QFrame(self)
         nllb_card.setObjectName("card")
         nllb_card_layout = QVBoxLayout(nllb_card)
@@ -1786,6 +2650,19 @@ class MainWindow(QMainWindow):
         self.compare_nllb_lat = QLabel("", self)
         self.compare_nllb_lat.setStyleSheet("color: #10b981; font-weight: bold; font-size: 11px;")
         nllb_h.addWidget(self.compare_nllb_lat)
+        self.compare_nllb_tts_btn = QPushButton("🔊", self)
+        self.compare_nllb_tts_btn.setObjectName("toolBtn")
+        self.compare_nllb_tts_btn.setFixedWidth(32)
+        self.compare_nllb_tts_btn.setToolTip(tr("tts_listen_tip"))
+        self.compare_nllb_tts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.compare_nllb_tts_btn.clicked.connect(
+            lambda: tts_service.toggle_speak(
+                self.compare_nllb_text.toPlainText(),
+                lang_hint=self.tgt_combo.currentData() or "auto",
+                tag="nllb",
+            )
+        )
+        nllb_h.addWidget(self.compare_nllb_tts_btn)
         self.compare_nllb_copy_btn = QPushButton(tr("copy_btn"), self)
         self.compare_nllb_copy_btn.setObjectName("toolBtn")
         self.compare_nllb_copy_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -1799,7 +2676,6 @@ class MainWindow(QMainWindow):
         nllb_card_layout.addWidget(self.compare_nllb_text)
         compare_layout.addWidget(nllb_card, 1)
 
-        # Compare Card 2: Local LLM
         lms_card = QFrame(self)
         lms_card.setObjectName("card")
         lms_card_layout = QVBoxLayout(lms_card)
@@ -1813,8 +2689,21 @@ class MainWindow(QMainWindow):
         self.compare_lms_title.setMinimumWidth(60)
         lms_h.addWidget(self.compare_lms_title, 1)
         self.compare_lms_lat = QLabel("", self)
-        self.compare_lms_lat.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 11px;")
+        self.compare_lms_lat.setStyleSheet("color: #0284c7; font-weight: bold; font-size: 11px;")
         lms_h.addWidget(self.compare_lms_lat)
+        self.compare_lms_tts_btn = QPushButton("🔊", self)
+        self.compare_lms_tts_btn.setObjectName("toolBtn")
+        self.compare_lms_tts_btn.setFixedWidth(32)
+        self.compare_lms_tts_btn.setToolTip(tr("tts_listen_tip"))
+        self.compare_lms_tts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.compare_lms_tts_btn.clicked.connect(
+            lambda: tts_service.toggle_speak(
+                self.compare_lms_text.toPlainText(),
+                lang_hint=self.tgt_combo.currentData() or "auto",
+                tag="lms",
+            )
+        )
+        lms_h.addWidget(self.compare_lms_tts_btn)
         self.compare_lms_copy_btn = QPushButton(tr("copy_btn"), self)
         self.compare_lms_copy_btn.setObjectName("toolBtn")
         self.compare_lms_copy_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -1830,7 +2719,7 @@ class MainWindow(QMainWindow):
 
         self.target_layout.addWidget(self.compare_widget)
         self.splitter.addWidget(self.target_container)
-        self.splitter.setSizes([470, 550])
+        self.splitter.setSizes([480, 560])
         main_layout.addWidget(self.splitter, 1)
 
         # Status Bar
@@ -1851,13 +2740,11 @@ class MainWindow(QMainWindow):
         self.ocr_shortcut = QShortcut(QKeySequence(pynput_to_qt(config.get("hotkey_ocr", "<ctrl>+<shift>+s"))), self, self.start_screen_ocr)
         self.voice_shortcut = QShortcut(QKeySequence(pynput_to_qt(config.get("hotkey_voice", "<ctrl>+<shift>+m"))), self, self.toggle_voice_input)
 
-        # Debounce timer
         self.debounce_timer = QTimer(self)
         self.debounce_timer.setSingleShot(True)
         self.debounce_timer.setInterval(600)
         self.debounce_timer.timeout.connect(self.on_debounce_translate)
 
-        # Restore engine mode (smart fallback to NLLB if user has zero local LLMs installed)
         init_mode = config.get("engine", "compare")
         avail_llm, _, _ = lmstudio_translator.get_offline_ready_summary()
         is_llm_online, _, _ = lmstudio_translator.check_connection()
@@ -1867,7 +2754,6 @@ class MainWindow(QMainWindow):
 
         self.src_combo.select_code(config.get("source_lang", "auto"), record=False)
         self.tgt_combo.select_code(config.get("target_lang", "auto"), record=False)
-        self.update_lang_buttons_ui()
 
     def _set_lms_card_header(self, backend_name: str, model_name: str = ""):
         clean_base = model_name.replace("\\", "/").split("/")[-1].replace(".gguf", "") if model_name else ""
@@ -1889,53 +2775,63 @@ class MainWindow(QMainWindow):
         self.check_backends_status()
 
     def check_backends_status(self):
-        # 1. NLLB status
+        dark = is_dark_mode()
+        ok_col = "#10b981" if dark else "#059669"
+        warn_col = "#f59e0b" if dark else "#d97706"
+        info_col = "#38bdf8" if dark else "#0284c7"
+        muted_col = get_palette(dark)["text_muted"]
+
         self.downloader_checker = ModelDownloader()
         if self.downloader_checker.is_model_complete():
             self.banner_frame.hide()
             dev_str = f"CUDA ({self._gpu_name})" if nllb_translator.check_cuda_available() else "CPU"
             self.status_nllb_lbl.setText(tr("status_nllb_ready").format(dev=dev_str))
-            self.status_nllb_lbl.setStyleSheet("color: #10b981; font-weight: 500;")
+            self.status_nllb_lbl.setStyleSheet(f"color: {ok_col}; font-weight: 600;")
         else:
             self.banner_frame.show()
             self.status_nllb_lbl.setText(tr("status_nllb_missing"))
-            self.status_nllb_lbl.setStyleSheet("color: #f59e0b; font-weight: 500;")
+            self.status_nllb_lbl.setStyleSheet(f"color: {warn_col}; font-weight: 600;")
 
-        # 2. Whisper voice status
         tier = config.get("stt_model_size", "turbo")
         if is_whisper_model_complete(tier):
-            self.status_voice_lbl.setText(f" 🎤 Whisper ({tier}): готов ")
-            self.status_voice_lbl.setStyleSheet("color: #10b981; font-weight: 500;")
+            dev_badge, dev_reason = speech_engine.get_expected_device_badge()
+            eng_lbl = "Parakeet 0.6B" if tier == "parakeet_v3" else f"Whisper ({tier})"
+            self.status_voice_lbl.setText(f" 🎤 {eng_lbl}: готов [{dev_badge}] ")
+            self.status_voice_lbl.setToolTip(dev_reason)
+            self.status_voice_lbl.setStyleSheet(f"color: {ok_col}; font-weight: 600;")
         else:
             self.status_voice_lbl.setText(" 🎤 Голос: скачайте в 1 клик ")
-            self.status_voice_lbl.setStyleSheet("color: #94a3b8;")
+            self.status_voice_lbl.setToolTip("")
+            self.status_voice_lbl.setStyleSheet(f"color: {muted_col};")
 
-        # 3. Local LLM (LM Studio / llama-server / Ollama)
         is_on, model, _ = lmstudio_translator.check_connection()
         if is_on:
             b_name = "Ollama" if ":11434" in lmstudio_translator.base_url else "LM Studio"
             clean_m = model.replace("\\", "/").split("/")[-1].replace(".gguf", "")
             self.status_lms_lbl.setText(f" ✓ {b_name}: {clean_m} ")
-            self.status_lms_lbl.setStyleSheet("color: #10b981; font-weight: 500;")
+            self.status_lms_lbl.setStyleSheet(f"color: {ok_col}; font-weight: 600;")
             self._set_lms_card_header(b_name, model)
         else:
             avail, b_lbl, m_lbl = lmstudio_translator.get_offline_ready_summary()
             if avail and config.get("auto_start_local_server", True):
                 self.status_lms_lbl.setText(f" 💤 {b_lbl}: авто ({m_lbl}) ")
-                self.status_lms_lbl.setStyleSheet("color: #38bdf8; font-weight: 500;")
+                self.status_lms_lbl.setStyleSheet(f"color: {info_col}; font-weight: 600;")
                 self._set_lms_card_header(b_lbl, m_lbl)
             else:
                 self.status_lms_lbl.setText(f" {tr('status_lms_offline')} ")
-                self.status_lms_lbl.setStyleSheet("color: #94a3b8;")
+                self.status_lms_lbl.setStyleSheet(f"color: {muted_col};")
                 self._set_lms_card_header("LM Studio")
 
     def retranslate_ui(self):
-        self.setWindowTitle(tr("app_title"))
+        self.setWindowTitle(format_app_window_title())
         self.btn_mode_nllb.setText(tr("mode_nllb"))
         self.btn_mode_lms.setText(tr("mode_lms"))
         self.btn_mode_compare.setText(tr("mode_compare"))
         self.wizard_btn.setToolTip(tr("wizard_btn_tip"))
         self.settings_btn.setToolTip(tr("settings_btn_tip"))
+        self.theme_btn.setToolTip(tr("theme_light_tip") if is_dark_mode() else tr("theme_dark_tip"))
+        if hasattr(self, "top_vram_btn"):
+            self.top_vram_btn.setToolTip(tr("top_global_vram_tip"))
         self.translate_btn.setText(tr("translate_btn"))
 
         self.banner_text.setText(tr("banner_missing"))
@@ -1950,9 +2846,15 @@ class MainWindow(QMainWindow):
         self.tgt_combo.retranslate()
 
         self.src_title_lbl.setText(tr("source_title"))
-        if not self.voice_controller.is_recording:
-            self.mic_btn.setText(f"🎤 {tr('mic_btn')}")
-        self.mic_btn.setToolTip(tr("mic_btn_tip"))
+        self.mic_stop_btn.setText(f"⏹ {tr('mic_btn_stop')}")
+        self.btn_rec_autostop.retranslate()
+        self.btn_rec_manual.retranslate()
+        if hasattr(self, "btn_doc_hud"):
+            self.btn_doc_hud.setText(tr("voice_to_doc_btn"))
+            hk_disp = pynput_to_qt(config.get("hotkey_global_dictate", "<ctrl>+<shift>+<space>"))
+            self.btn_doc_hud.setToolTip(tr("voice_to_doc_tip").format(hk=hk_disp))
+        self._style_voice_autotran_pill()
+        self.voice_autotran_btn.setToolTip(tr("voice_autotran_tip"))
         self.paste_btn.setText(f"📋 {tr('paste_btn')}")
         self.ocr_btn.setText(f"📷 {tr('ocr_btn')}")
         self.ocr_btn.setToolTip(tr("ocr_btn_tip"))
@@ -2043,48 +2945,52 @@ class MainWindow(QMainWindow):
         self._style_quick_btn(self.tgt_btn_auto, tgt == "auto")
 
     def _style_quick_btn(self, btn: QPushButton, is_active: bool):
+        p = get_palette(is_dark_mode())
         if is_active:
-            btn.setStyleSheet("""
-                QPushButton#langQuickBtn {
-                    background-color: #1e3a8a; color: #93c5fd; border: 1px solid #3b82f6;
-                    border-radius: 6px; padding: 5px 12px; font-size: 12px; font-weight: bold;
-                }
+            btn.setStyleSheet(f"""
+                QPushButton#langQuickBtn {{
+                    background-color: {p['quick_active_bg']};
+                    color: {p['quick_active_text']};
+                    border: 1px solid #3b82f6;
+                    border-radius: 6px;
+                    padding: 5px 12px;
+                    font-size: 12px;
+                    font-weight: bold;
+                }}
             """)
         else:
-            btn.setStyleSheet("""
-                QPushButton#langQuickBtn {
-                    background-color: #171a23; color: #94a3b8; border: 1px solid #2d3345;
-                    border-radius: 6px; padding: 5px 12px; font-size: 12px; font-weight: 600;
-                }
-                QPushButton#langQuickBtn:hover {
-                    background-color: #212636; color: #f1f5f9; border-color: #3e475f;
-                }
+            btn.setStyleSheet(f"""
+                QPushButton#langQuickBtn {{
+                    background-color: {p['quick_idle_bg']};
+                    color: {p['quick_idle_text']};
+                    border: 1px solid {p['quick_idle_border']};
+                    border-radius: 6px;
+                    padding: 5px 12px;
+                    font-size: 12px;
+                    font-weight: 600;
+                }}
+                QPushButton#langQuickBtn:hover {{
+                    background-color: {p['tool_hover']};
+                    color: {p['text_main']};
+                    border-color: #3b82f6;
+                }}
             """)
 
     # --- Microphone / Smartphone Voice Input ---
 
     def _prompt_download_voice_model(self, current_tier: str) -> Optional[str]:
-        """Show a crisp dark-mode dialog letting user pick Whisper model size and confirm download."""
+        dark = is_dark_mode()
+        p = get_palette(dark)
         dlg = QDialog(self)
         dlg.setWindowTitle("Голосовой ввод с микрофона")
-        dlg.setFixedSize(480, 250)
-        dlg.setStyleSheet("""
-            QDialog { background-color: #16181f; color: #f1f5f9; }
-            QLabel { color: #e2e8f0; font-size: 13px; background: transparent; }
-            QComboBox {
-                background-color: #212530; color: #f8fafc; border: 1px solid #3b82f6;
-                border-radius: 6px; padding: 6px 10px; font-size: 12px;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #161922; color: #f8fafc; selection-background-color: #2563eb;
-            }
-        """)
+        dlg.setFixedSize(490, 250)
+        dlg.setStyleSheet(get_dialog_qss(dark))
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(20, 18, 20, 18)
         lay.setSpacing(12)
 
         hdr = QLabel("🎤 Установка локальной модели распознавания речи", dlg)
-        hdr.setStyleSheet("font-size: 14px; font-weight: bold; color: #f8fafc;")
+        hdr.setStyleSheet(f"font-size: 14px; font-weight: bold; color: {p['text_main']};")
         lay.addWidget(hdr)
 
         desc = QLabel(
@@ -2093,12 +2999,12 @@ class MainWindow(QMainWindow):
             dlg,
         )
         desc.setWordWrap(True)
-        desc.setStyleSheet("color: #cbd5e1; font-size: 12px;")
         lay.addWidget(desc)
 
-        combo = QComboBox(dlg)
+        combo = make_compact_combo(QComboBox(dlg))
         combo.setMinimumHeight(34)
         combo.addItem("⭐ Whisper Large-v3 Turbo (~809 МБ • Максимальная точность и скорость)", "turbo")
+        combo.addItem("🚀 NVIDIA Parakeet TDT 0.6B (~630 МБ • Быстрый резервный ONNX для CPU)", "parakeet_v3")
         combo.addItem("⚡ Whisper Small (~465 МБ • Оптимальный баланс)", "small")
         combo.addItem("🪶 Whisper Base (~145 МБ • Лёгкая модель для слабых ПК)", "base")
         idx = combo.findData(current_tier)
@@ -2111,27 +3017,14 @@ class MainWindow(QMainWindow):
         btns = QHBoxLayout()
         btns.addStretch()
         no_btn = QPushButton("Отмена", dlg)
+        no_btn.setObjectName("secBtn")
         no_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        no_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #334155; color: #e2e8f0; border: none;
-                border-radius: 6px; padding: 7px 18px; font-weight: 600; font-size: 12px;
-            }
-            QPushButton:hover { background-color: #475569; color: #ffffff; }
-        """)
         no_btn.clicked.connect(dlg.reject)
         btns.addWidget(no_btn)
 
         yes_btn = QPushButton("⬇ Скачать сейчас", dlg)
         yes_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         yes_btn.setDefault(True)
-        yes_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #2563eb; color: #ffffff; border: none;
-                border-radius: 6px; padding: 7px 20px; font-weight: 600; font-size: 12px;
-            }
-            QPushButton:hover { background-color: #1d4ed8; }
-        """)
         yes_btn.clicked.connect(dlg.accept)
         btns.addWidget(yes_btn)
         lay.addLayout(btns)
@@ -2142,11 +3035,120 @@ class MainWindow(QMainWindow):
             return chosen
         return None
 
+    def _on_toggle_voice_autotran(self, checked: bool):
+        config.set("stt_auto_translate", bool(checked))
+        self._style_voice_autotran_pill()
+
+    def _style_voice_autotran_pill(self):
+        if not hasattr(self, "voice_autotran_btn"):
+            return
+        dark = is_dark_mode()
+        p = get_palette(dark)
+        on = bool(config.get("stt_auto_translate", True))
+        self.voice_autotran_btn.blockSignals(True)
+        self.voice_autotran_btn.setChecked(on)
+        self.voice_autotran_btn.blockSignals(False)
+
+        state_word = ("ВКЛ" if on else "ВЫКЛ") if config.get("ui_language", "ru") == "ru" else ("ON" if on else "OFF")
+        prefix = "✓ " if on else ""
+        self.voice_autotran_btn.setText(f"{prefix}{tr('voice_autotran_pill')}: {state_word}")
+
+        if on:
+            bg = "#064e3b" if dark else "#dcfce7"
+            fg = "#6ee7b7" if dark else "#166534"
+            bdr = "#10b981" if dark else "#22c55e"
+        else:
+            bg = p["tool_bg"]
+            fg = p["text_muted"]
+            bdr = p["tool_border"]
+
+        self.voice_autotran_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {bg}; color: {fg}; border: 1px solid {bdr};
+                border-radius: 6px; padding: 2px 9px; font-size: 11px; font-weight: 700;
+            }}
+            QPushButton:hover {{ border-color: #3b82f6; }}
+        """)
+
+    def _on_tts_state_changed(self, is_playing: bool, active_tag: str):
+        mapping = (
+            ("src", getattr(self, "src_tts_btn", None)),
+            ("single", getattr(self, "single_tts_btn", None)),
+            ("nllb", getattr(self, "compare_nllb_tts_btn", None)),
+            ("lms", getattr(self, "compare_lms_tts_btn", None)),
+        )
+        for tag, btn in mapping:
+            if btn is not None:
+                active = is_playing and active_tag == tag
+                btn.setText("⏹" if active else "🔊")
+                btn.setToolTip(tr("tts_stop_tip") if active else tr("tts_listen_tip"))
+
+    def eventFilter(self, obj, event):
+        if hasattr(self, "voice_gain_btn") and obj == self.voice_gain_btn and event.type() == QEvent.Type.Wheel:
+            delta = event.angleDelta().y()
+            cur_pct = int(round(float(config.get("stt_mic_gain", 1.0) or 1.0) * 100))
+            step = 10 if delta > 0 else -10
+            new_pct = max(50, min(300, cur_pct + step))
+            config.set("stt_mic_gain", round(new_pct / 100.0, 2))
+            self.voice_gain_btn.setText(f"🔊 {new_pct}%")
+            return True
+        return super().eventFilter(obj, event)
+
+    def _show_quick_gain_popup(self):
+        dark = is_dark_mode()
+        p = get_palette(dark)
+        pop = QDialog(self, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        pop.setStyleSheet(get_dialog_qss(dark) + f"""
+            QDialog {{
+                background-color: {p['card_bg']};
+                border: 1px solid #3b82f6;
+                border-radius: 8px;
+            }}
+        """)
+        lay = QVBoxLayout(pop)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+
+        cur_pct = int(round(float(config.get("stt_mic_gain", 1.0) or 1.0) * 100))
+        lbl = QLabel(f"🔊 {tr('settings_voice_gain')} {cur_pct}%", pop)
+        lbl.setStyleSheet(f"font-weight: bold; color: {p['text_main']};")
+        lay.addWidget(lbl)
+
+        sld = QSlider(Qt.Orientation.Horizontal, pop)
+        sld.setRange(50, 300)
+        sld.setSingleStep(10)
+        sld.setMinimumWidth(200)
+        sld.setValue(max(50, min(300, cur_pct)))
+
+        def _upd(val: int):
+            lbl.setText(f"🔊 {tr('settings_voice_gain')} {val}%")
+            config.set("stt_mic_gain", round(val / 100.0, 2))
+            self.voice_gain_btn.setText(f"🔊 {val}%")
+
+        sld.valueChanged.connect(_upd)
+        lay.addWidget(sld)
+
+        agc_cb = QCheckBox(tr("settings_voice_agc"), pop)
+        agc_cb.setChecked(bool(config.get("stt_agc", True)))
+        agc_cb.toggled.connect(lambda v: config.set("stt_agc", bool(v)))
+        lay.addWidget(agc_cb)
+
+        pop.adjustSize()
+        pos = self.voice_gain_btn.mapToGlobal(self.voice_gain_btn.rect().bottomRight())
+        pop.move(pos.x() - pop.width(), pos.y() + 4)
+        pop.exec()
+
     def toggle_voice_input(self):
+        """Toggle voice recording using user's default mode preference (for Ctrl+Shift+M hotkey)."""
+        default_auto = bool(config.get("stt_auto_stop_silence", True))
+        self.start_or_stop_voice_mode(auto_stop=default_auto)
+
+    def start_or_stop_voice_mode(self, auto_stop: bool = True):
         if self.voice_controller.is_recording:
             self.voice_controller.stop_recording(cancel=False)
             return
 
+        tts_service.stop()
         tier = config.get("stt_model_size", "turbo")
         if not is_whisper_model_complete(tier):
             chosen_tier = self._prompt_download_voice_model(tier)
@@ -2159,74 +3161,119 @@ class MainWindow(QMainWindow):
                     return
             self.check_backends_status()
 
-        # Preserve any existing text before starting voice dictation
-        existing = self.src_text.toPlainText().strip()
-        self._voice_prefix_text = (existing + " ") if existing else ""
+        # Preserve exact cursor position, empty lines (\n\n), and surrounding formatting without .strip()!
+        full_doc = self.src_text.toPlainText()
+        cur = self.src_text.textCursor()
+        sel_start = min(cur.position(), cur.anchor())
+        sel_end = max(cur.position(), cur.anchor())
+        self._voice_before_cursor = full_doc[:sel_start]
+        self._voice_after_cursor = full_doc[sel_end:]
+        self._voice_orig_cursor_pos = sel_start
         self.layout_undo_frame.hide()
 
         src_lang = self.src_combo.currentData() or "auto"
-        self.voice_controller.start_recording(src_lang=src_lang)
+        self.voice_controller.start_recording(src_lang=src_lang, auto_stop=auto_stop)
 
-    def _on_voice_started(self):
-        self.mic_btn.setObjectName("micBtnRec")
-        self.mic_btn.setText(f"⏹ {tr('mic_btn_stop')}")
-        self.mic_btn.style().unpolish(self.mic_btn)
-        self.mic_btn.style().polish(self.mic_btn)
-        self.voice_level_bar.setValue(0)
-        self.voice_status_lbl.setText(f"🔴 0:00 • {tr('mic_listening')}")
+    def _compose_voice_at_cursor(self, dictated: str, apply_commands: bool = False) -> tuple:
+        """
+        Insert dictated speech strictly at the user's cursor position without stripping
+        any manual newlines (\n\n) or altering document formatting.
+        Returns (new_full_text, new_cursor_position).
+        """
+        raw = (dictated or "").strip()
+        before = self._voice_before_cursor
+        after = self._voice_after_cursor
+        if not raw:
+            return (before + after, self._voice_orig_cursor_pos)
+
+        if apply_commands and config.get("voice_commands_enabled", True):
+            tokens = parse_voice_commands(raw, enabled=True)
+            clean = render_tokens_for_plain_editor(tokens)
+        else:
+            clean = raw
+
+        if not clean:
+            return (before + after, self._voice_orig_cursor_pos)
+
+        if clean.startswith("\n") or not before or before[-1].isspace() or before[-1] in "([«\"'“„":
+            left_sep = ""
+        else:
+            left_sep = " "
+
+        if clean.endswith(("\n", " ")) or not after or after[0].isspace() or after[0] in ".,!?;:)]»\"'”":
+            right_sep = ""
+        else:
+            right_sep = " "
+
+        head = before + left_sep + clean
+        return (head + right_sep + after, len(head))
+
+    def _apply_src_text_and_cursor(self, full_text: str, cursor_pos: int):
+        self.src_text.blockSignals(True)
+        self.src_text.setPlainText(full_text)
+        c = self.src_text.textCursor()
+        c.setPosition(max(0, min(len(full_text), cursor_pos)))
+        self.src_text.setTextCursor(c)
+        self.src_text.ensureCursorVisible()
+        self.src_text.blockSignals(False)
+        self.update_char_count()
+
+    def _on_voice_started(self, is_auto_stop: bool = True):
+        self.mic_stop_btn.show()
+        self.btn_rec_autostop.set_recording_active(is_auto_stop)
+        self.btn_rec_manual.set_recording_active(not is_auto_stop)
+        self.voice_waveform.reset()
+        self.voice_vu_meter.reset()
+        gain_pct = int(round(float(config.get("stt_mic_gain", 1.0) or 1.0) * 100))
+        self.voice_gain_btn.setText(f"🔊 {gain_pct}%")
+        self.voice_timer_lbl.setText("🔴 0:00,0")
+        self.voice_sub_lbl.setText(tr("voice_recording_now") if is_auto_stop else tr("voice_recording_manual"))
+        self.voice_sub_lbl.setStyleSheet(
+            f"color: {'#dc2626' if is_auto_stop else '#7c3aed'}; font-size: 10px; font-weight: 600; border: none; background: transparent;"
+        )
         self.voice_bar_frame.show()
 
     def _on_voice_level(self, level: float, elapsed: float, speech_detected: bool):
         mins = int(elapsed) // 60
         secs = int(elapsed) % 60
-        hint = tr("mic_speaking") if speech_detected else tr("mic_listening")
-        self.voice_status_lbl.setText(f"🔴 {mins}:{secs:02d} • {hint}")
-        self.voice_level_bar.setValue(int(min(100, max(4, level * 100))))
+        tenths = int((elapsed - int(elapsed)) * 10)
+        self.voice_timer_lbl.setText(f"🔴 {mins}:{secs:02d},{tenths}")
+        self.voice_vu_meter.set_level(level)
+
+    def _on_voice_waveform(self, peaks: list, speech_detected: bool):
+        self.voice_waveform.push_samples(peaks, speech_detected)
 
     def _on_voice_partial(self, partial_text: str):
         if not self.voice_controller.is_recording:
             return
-        combined = f"{self._voice_prefix_text}{partial_text}"
-        self.src_text.blockSignals(True)
-        self.src_text.setPlainText(combined)
-        c = self.src_text.textCursor()
-        c.movePosition(c.MoveOperation.End)
-        self.src_text.setTextCursor(c)
-        self.src_text.blockSignals(False)
-        self.update_char_count()
+        full_text, cur_pos = self._compose_voice_at_cursor(partial_text)
+        self._apply_src_text_and_cursor(full_text, cur_pos)
 
     def _on_voice_transcribing_final(self):
         self._reset_mic_button_style()
-        self.voice_status_lbl.setText(f"⏳ {tr('mic_transcribing')}")
-        self.voice_level_bar.setValue(100)
+        self.voice_sub_lbl.setText("⏳ Распознаю...")
+        self.voice_sub_lbl.setStyleSheet("color: #0284c7; font-size: 10px; font-weight: 700; border: none; background: transparent;")
 
     def _on_voice_final(self, final_text: str, latency_ms: float, detected_lang: str):
         self.voice_bar_frame.hide()
         self._reset_mic_button_style()
+        self.check_backends_status()
 
         if not final_text.strip():
-            # Restore prefix without partial artifacts if speech was empty
-            self.src_text.blockSignals(True)
-            self.src_text.setPlainText(self._voice_prefix_text.strip())
-            self.src_text.blockSignals(False)
-            self.update_char_count()
+            self._apply_src_text_and_cursor(
+                self._voice_before_cursor + self._voice_after_cursor,
+                self._voice_orig_cursor_pos,
+            )
             self.statusBar.showMessage(f"🎤 {tr('mic_no_speech')}", 3000)
             return
 
-        combined = f"{self._voice_prefix_text}{final_text.strip()}"
-        self.src_text.blockSignals(True)
-        self.src_text.setPlainText(combined)
-        c = self.src_text.textCursor()
-        c.movePosition(c.MoveOperation.End)
-        self.src_text.setTextCursor(c)
-        self.src_text.blockSignals(False)
-        self.update_char_count()
+        full_text, cur_pos = self._compose_voice_at_cursor(final_text, apply_commands=True)
+        self._apply_src_text_and_cursor(full_text, cur_pos)
 
         lang_tag = f" [{detected_lang.upper()}]" if detected_lang else ""
-        self.statusBar.showMessage(f"🎤 Распознано{lang_tag} за {latency_ms:.0f} ms ({speech_engine.device.upper()})", 4000)
+        self.statusBar.showMessage(f"🎤 Распознано{lang_tag} за {latency_ms:.0f} ms ({speech_engine.device.upper()})", 4500)
 
         if config.get("stt_auto_translate", True):
-            # Spoken text never has mistyped keyboard layout!
             self._suppress_layout_autofix_once = True
             self.trigger_translation()
 
@@ -2238,12 +3285,15 @@ class MainWindow(QMainWindow):
     def _on_voice_cancelled(self):
         self.voice_bar_frame.hide()
         self._reset_mic_button_style()
+        self._apply_src_text_and_cursor(
+            self._voice_before_cursor + self._voice_after_cursor,
+            self._voice_orig_cursor_pos,
+        )
 
     def _reset_mic_button_style(self):
-        self.mic_btn.setObjectName("micBtnIdle")
-        self.mic_btn.setText(f"🎤 {tr('mic_btn')}")
-        self.mic_btn.style().unpolish(self.mic_btn)
-        self.mic_btn.style().polish(self.mic_btn)
+        self.mic_stop_btn.hide()
+        self.btn_rec_autostop.set_recording_active(False)
+        self.btn_rec_manual.set_recording_active(False)
 
     # --- Source Text & Layout Actions ---
 
@@ -2262,7 +3312,6 @@ class MainWindow(QMainWindow):
             self.src_text.setPlainText(text)
 
     def undo_layout_autofix(self):
-        """Restore original text before auto-layout correction and translate it as-is."""
         if self._last_pre_layout_text is not None:
             orig = self._last_pre_layout_text
             self._last_pre_layout_text = None
@@ -2275,13 +3324,11 @@ class MainWindow(QMainWindow):
             self.trigger_translation()
 
     def toggle_source_layout(self):
-        """Explicit Punto Switcher toggle via button / Ctrl+R / Pause."""
         from app.layout_converter import toggle_layout
         self.layout_undo_frame.hide()
         cursor = self.src_text.textCursor()
         if cursor.hasSelection():
-            selected = cursor.selectedText()
-            cursor.insertText(toggle_layout(selected))
+            cursor.insertText(toggle_layout(cursor.selectedText()))
         else:
             text = self.src_text.toPlainText()
             if text:
@@ -2391,11 +3438,85 @@ class MainWindow(QMainWindow):
             self.lms_worker.finished.connect(self.on_single_lms_finished)
             self.lms_worker.start()
 
+    def _poll_vram_async(self, force_fresh: bool = False):
+        if self._vram_poll_busy:
+            return
+        if not force_fresh and (not self.isVisible() or self.isMinimized()):
+            return
+        self._vram_poll_busy = True
+
+        import threading
+        def _worker():
+            try:
+                from app.local_models import get_gpu_vram_stats_mb
+                st = get_gpu_vram_stats_mb(max_age_sec=0.0 if force_fresh else 2.5)
+                if st and st[2] > 0:
+                    self._vram_stats_ready.emit(st[0], st[1], st[2])
+            finally:
+                self._vram_poll_busy = False
+
+        threading.Thread(target=_worker, daemon=True, name="VramBadgePoll").start()
+
+    def _on_vram_stats_updated(self, used_mb: int, free_mb: int, total_mb: int):
+        self._vram_stats = (used_mb, free_mb, total_mb)
+        self._style_top_vram_btn()
+
+    def _style_top_vram_btn(self):
+        if not hasattr(self, "top_vram_btn"):
+            return
+        dark = is_dark_mode()
+        p = get_palette(dark)
+        if not self._vram_stats or self._vram_stats[2] <= 0:
+            self.top_vram_btn.setText("🔥 VRAM 🧹")
+            bg = p["tool_bg"]
+            fg = p["text_sub"]
+            bdr = p["card_border"]
+        else:
+            used_mb, free_mb, total_mb = self._vram_stats
+            pct = int(round((used_mb / max(total_mb, 1)) * 100))
+            u_gb = used_mb / 1024.0
+            t_gb = total_mb / 1024.0
+            if pct >= 85:
+                self.top_vram_btn.setText(f"🔥 VRAM {u_gb:.1f}/{t_gb:.0f} ГБ 🧹")
+                bg = "#450a0a" if dark else "#fef2f2"
+                fg = "#fca5a5" if dark else "#b91c1c"
+                bdr = "#ef4444"
+            elif pct >= 70:
+                self.top_vram_btn.setText(f"⚠️ VRAM {u_gb:.1f}/{t_gb:.0f} ГБ 🧹")
+                bg = "#451a03" if dark else "#fffbeb"
+                fg = "#fcd34d" if dark else "#b45309"
+                bdr = "#d97706"
+            else:
+                self.top_vram_btn.setText(f"📊 VRAM {u_gb:.1f}/{t_gb:.0f} ГБ 🧹")
+                bg = p["tool_bg"]
+                fg = "#6ee7b7" if dark else "#047857"
+                bdr = "#10b981" if dark else "#34d399"
+            self.top_vram_btn.setToolTip(
+                f"Видеопамять GPU: занято {u_gb:.2f} из {t_gb:.1f} ГБ ({pct}%, свободно {free_mb / 1024.0:.2f} ГБ)\n"
+                f"{tr('top_global_vram_tip')}"
+            )
+
+        self.top_vram_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {bg}; color: {fg}; border: 1px solid {bdr};
+                border-radius: 6px; padding: 4px 9px; font-size: 11px; font-weight: 700;
+            }}
+            QPushButton:hover {{
+                background-color: #dc2626; color: #ffffff; border: 1px solid #ef4444;
+            }}
+        """)
+
+    def on_vram_cleaned_feedback(self, msg: str):
+        self._last_vram_clean_msg = msg
+        self.statusBar.showMessage(msg, 7000)
+        self._poll_vram_async(force_fresh=True)
+
     def _decrement_active_workers(self):
         self.active_workers_count -= 1
         if self.active_workers_count <= 0:
             self.translate_btn.setEnabled(True)
             self.check_backends_status()
+            self._poll_vram_async(force_fresh=True)
 
     def on_nllb_finished(self, req_id: int, res: str, lat: float, err: str):
         if req_id != self.current_req_id:
@@ -2404,7 +3525,7 @@ class MainWindow(QMainWindow):
             if "model.bin" in err:
                 self.compare_nllb_text.setPlainText(
                     f"❌ Ошибка NLLB: файлы модели не найдены.\n\n"
-                    f"💡 Нажмите кнопку «🪄» вверху или фиолетовую кнопку «{tr('banner_download')}», "
+                    f"💡 Нажмите кнопку «🪄» вверху или кнопку «{tr('banner_download')}», "
                     f"чтобы скачать офлайн-переводчик в 1 клик или указать папку на другом диске."
                 )
             else:
@@ -2460,10 +3581,17 @@ class MainWindow(QMainWindow):
         dlg.start()
         self.check_backends_status()
 
-    def open_settings(self):
-        dlg = SettingsDialog(self)
+    def open_settings(self, scroll_to_voice: bool = False, initial_tab: Optional[str] = None):
+        dlg = SettingsDialog(self, scroll_to_voice=bool(scroll_to_voice), initial_tab=initial_tab)
         dlg.free_vram_clicked.connect(self.free_vram_requested.emit)
+        dlg.global_free_vram_clicked.connect(self.global_free_vram_requested.emit)
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._style_voice_autotran_pill()
+            self.btn_rec_autostop.retranslate()
+            self.btn_rec_manual.retranslate()
+            if hasattr(self, "btn_doc_hud"):
+                hk_disp = pynput_to_qt(config.get("hotkey_global_dictate", "<ctrl>+<shift>+<space>"))
+                self.btn_doc_hud.setToolTip(tr("voice_to_doc_tip").format(hk=hk_disp))
             self.check_backends_status()
             self.hotkeys_changed.emit()
             if hasattr(self, "ocr_shortcut") and self.ocr_shortcut:

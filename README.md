@@ -8,8 +8,8 @@
   <img src="https://img.shields.io/badge/Model-Meta%20NLLB--200%201.3B%20INT8-orange" alt="NLLB" />
   <img src="https://img.shields.io/badge/LLM-LM%20Studio%20API-red" alt="LM Studio" />
   <img src="https://img.shields.io/badge/OCR-Vision%20LLM%20Snippet-teal" alt="Vision OCR" />
-  <img src="https://img.shields.io/badge/Voice-Faster--Whisper%20AI-blue" alt="Voice Input" />
-  <img src="https://img.shields.io/badge/Version-v1.4.4-brightgreen" alt="Version" />
+  <img src="https://img.shields.io/badge/Voice-Whisper%20%2B%20Parakeet%200.6B-blue" alt="Voice Input" />
+  <img src="https://img.shields.io/badge/Version-v1.5.11-brightgreen" alt="Version" />
   <img src="https://img.shields.io/badge/License-MIT-brightgreen" alt="License" />
 </p>
 
@@ -22,7 +22,7 @@
 <a name="english"></a>
 # English
 
-**Local Translator** is a fast, 100% private, and feature-rich desktop translation tool for Windows in the spirit of the classic *QTranslate*. It seamlessly pairs high-speed offline neural machine translation (**Meta NLLB-200 1.3B INT8** via **CTranslate2**), smartphone-style offline **Voice Input** (**Faster-Whisper** Large-v3-Turbo / Small / Base), and any local Large Language Models and Vision-Language models from **LM Studio** or **Ollama** (including models moved to other drives).
+**Local Translator** is a fast, 100% private, and feature-rich desktop translation & voice dictation suite for Windows in the spirit of the classic *QTranslate*. It seamlessly pairs high-speed offline neural machine translation (**Meta NLLB-200 1.3B INT8** via **CTranslate2** + native C++ **SentencePiece**), studio-grade offline **Voice Input & Live Document Dictation** directly into MS Word and any app (**Faster-Whisper Large-v3-Turbo** on CUDA/CPU + fast CPU backup **NVIDIA Parakeet TDT 0.6B v3 ONNX**), customizable multilingual voice formatting commands, offline **TTS read-aloud**, Light & Dark themes, and local LLMs / Vision OCR from **LM Studio** or **Ollama** with bulletproof VRAM protection.
 
 ## 📸 Screenshots
 
@@ -48,19 +48,21 @@
 * Accelerated by **CTranslate2** with NVIDIA CUDA (GPU) or optimized CPU INT8 execution.
 * Near-instant translation with typical latencies of **30–80 ms** on modern GPUs.
 
-### 2. 🎤 Smartphone-Style Offline Voice Input (Faster-Whisper AI, `Ctrl+Shift+M`)
-* **Speak and Translate Instantly**: Dictate into any microphone via native Windows WASAPI (`PyQt6.QtMultimedia` with automatic resampling for any mic) — zero external audio drivers required.
-* **Smartphone Experience**: Live streaming text preview while you speak, real-time volume level meter, **automatic stop on speech pause (~1.8 s)**, anti-hallucination filter, and automatic translation upon completion.
-* **3 Offline Whisper Models (1-Click Download)**: Choose between **Large-v3 Turbo** (~809 MB, flagship accuracy & speed), **Small** (~465 MB), or **Base** (~145 MB). Automatically uses CUDA + cuDNN 9 when installed, or seamlessly falls back to fast multi-threaded **CPU INT8** with zero crashes on any laptop.
+### 2. 🎤 Studio Voice Input, Live Document Dictation & Voice Formatting (`Ctrl+Shift+M` / `Ctrl+Shift+Space`)
+* **Live Streaming Dictation Directly into MS Word & Any App (`Ctrl+Shift+Space`)**: Non-activating floating HUD (`WS_EX_NOACTIVATE`) never steals focus from MS Word, browsers, or messengers. Dictated phrases stream directly into your cursor via Win32 Unicode `SendInput` (preserving clipboard contents) with a 2-line command cheat-sheet bar and `📌 Keep Open` pin mode.
+* **12 Customizable Voice Formatting Commands (All 12 Languages)**: Control MS Word natively via COM Automation (or any editor via keyboard) using your custom trigger keyword (default `Command` / `Команда`): *New line*, *New paragraph*, *Heading 1 / Centered / Subheading* (with automatic Enter after heading), *Bulleted list*, **⚡ Short list** (automatically presses Enter after every spoken phrase for rapid item-by-item lists), *Numbered list*, *End list*, *Align center*, *Bold*, and *Undo*.
+* **Dual Offline Speech Engines**:
+  * **Faster-Whisper AI** (`Large-v3 Turbo`, `Small`, `Base`) with 1-click **NVIDIA cuDNN 9** download, multi-drive CUDA 12 isolation, and automatic CPU ↔ GPU VRAM-aware switching.
+  * **NVIDIA Parakeet TDT 0.6B v3 (ONNX INT8)** — ultra-fast CPU backup engine for laptops/PCs without an NVIDIA GPU (25 European languages with auto-punctuation, zero VRAM used).
+* **Adobe Audition-Style Waveform & Audio Controls**: Dual Peak+RMS waveform, LED VU meter, 2 dedicated start modes (*Auto-stop on pause* & *Continuous manual*), DSP 85 Hz laptop fan filter, AGC, Hotwords dictionary, playback device & volume control with **automatic headphone mute during recording** (eliminates sidetone/echo), and offline **TTS (`🔊`)** read-aloud.
 
-### 3. 🤖 Local LLMs: LM Studio, Direct CUDA `llama-server` & Ollama (Multi-Drive Auto-Discovery)
-* **Multi-Drive Model Discovery**: Automatically reads custom moved model folders from `~/.lmstudio/settings.json` (`downloadsFolder`), `OLLAMA_MODELS` (env & Windows Registry), and scans all drives (`C:`–`Z:`) for NLLB, Whisper, LM Studio, and Ollama models.
+### 3. 🤖 Local LLMs: LM Studio, Direct CUDA `llama-server` & Ollama (Multi-Drive + VRAM Guard)
+* **Multi-Drive Model Discovery**: Automatically reads custom moved model folders from `~/.lmstudio/settings.json` (`downloadsFolder`), `OLLAMA_MODELS` (env & Windows Registry), and scans all drives (`C:`–`Z:`) for NLLB, Whisper, Parakeet, LM Studio, and Ollama models.
 * **Headless Auto-Start & Direct `llama-server` Fallback**: Automatically starts LM Studio / Ollama servers in the background, or launches `.gguf` models directly via CUDA `llama-server` (with `mmproj` Vision support) even if the LM Studio GUI app was moved or uninstalled.
-* **Smart VRAM Management**: Proactively frees ComfyUI VRAM (`:8188`/`:8189`), enforces strictly 1 LLM in VRAM, disables wasted `<think>` reasoning chains (`LLAMA_ARG_REASONING=off`), and auto-unloads VRAM when idle.
+* **Bulletproof VRAM Protection & Global Force Purge**: Binds spawned `llama-server.exe` to a Windows **Job Object (`KILL_ON_JOB_CLOSE`)** so orphaned GPU processes can never accumulate, enforces configurable VRAM budget (`70% / 80% / 90%`) with smart `-ngl` layer capping, shows a live **`📊 VRAM X.X/Y ГБ`** badge in the top bar, and provides a 1-click **🔥 Global Force VRAM Purge** button (in Main Window, Settings, and System Tray).
 
-### 3. ⚖️ Side-by-Side Dual Model Comparison (2 Models)
-* Translates text with both **NLLB-200** and **LM Studio** simultaneously.
-* Displays both outputs side-by-side with real-time response latency metrics in milliseconds (`⚡ ms`) and one-click copy buttons.
+### 4. ⚖️ Side-by-Side Dual Model Comparison (2 Models) & Themes (`☀️ / 🌙`)
+* Translates text with both **NLLB-200** and **LM Studio / Ollama** simultaneously with millisecond latency metrics (`⚡ ms`) and instant on-the-fly **Dark / Light theme** switching, tabbed Settings (5 tabs), and configurable window close behavior (Stay in Tray vs. Exit).
 
 ### 4. 📷 Screen Snippet OCR via Vision-Language LLM (`Ctrl+Shift+S`)
 * Built-in snipping overlay tool with multi-monitor and High-DPI physical coordinate support.
@@ -105,7 +107,8 @@
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd> | **Layout + Translate** | Converts layout of selected text and opens translation popup |
 | <kbd>Ctrl</kbd> + <kbd>R</kbd> | **Toggle Layout in UI** | Toggles layout of source text in main window or popup |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> | **Screen Snippet OCR** | Dims screen, captures selected rectangle, extracts text via Vision LLM & translates |
-| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd> | **Voice Input (Mic)** | Starts/stops offline Whisper voice dictation with live preview & auto-translate |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd> | **Voice Input (Translator)** | Starts/stops offline Whisper / Parakeet dictation in the translator window |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> | **Global Dictation HUD** | Opens floating bar for live streaming dictation & voice formatting commands directly into MS Word / any app |
 | <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | **Translate** | Triggers translation in the main window |
 | <kbd>Esc</kbd> | **Dismiss / Cancel** | Closes popup, settings dialog, or cancels screen snipping |
 
@@ -134,8 +137,8 @@ Local Translator automatically detects and connects to your locally installed AI
 ## 🚀 Quick Start
 
 ### Option A: One-Click Windows Setup Installer or Portable ZIP (Recommended)
-1. Download **[LocalTranslator-Setup-v1.4.4.exe](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (graphical Windows installer, no admin rights needed, choose any drive for AI models) **or** the Portable ZIP **[LocalTranslator-v1.4.4-windows-x64.zip](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (~228 MB).
-2. Launch `LocalTranslator` — the built-in **Quick Setup Wizard (`🪄`)** automatically discovers existing models on any drive or lets you download NLLB 1.3B and Whisper Voice models in 1 click.
+1. Download **[LocalTranslator-Setup-v1.5.11.exe](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (graphical Windows installer, no admin rights needed, choose any drive for AI models) **or** the Portable ZIP **[LocalTranslator-v1.5.11-windows-x64.zip](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (~129 MB).
+2. Launch `LocalTranslator` — the built-in **Quick Setup Wizard (`🪄`)** automatically discovers existing models on any drive or lets you download NLLB 1.3B, Whisper / Parakeet Voice models, and NVIDIA cuDNN 9 in 1 click.
 
 ### Option B: Run from Python Source
 
@@ -191,7 +194,7 @@ Or run `build_exe.bat`. The output will be generated in `dist/LocalTranslator/Lo
 <a name="русский"></a>
 # Русский
 
-**Local Translator** — быстрый, полностью автономный и конфиденциальный десктопный переводчик для Windows в стиле легендарного *QTranslate*. Сочетает сверхбыструю локальную нейросеть (**Meta NLLB-200 1.3B INT8** на движке **CTranslate2**), офлайн **голосовой ввод с микрофона «как на смартфоне»** (**Faster-Whisper** Large-v3-Turbo / Small / Base) и любые локальные LLM и Vision-модели из **LM Studio** или **Ollama** (включая модели, перенесённые на другие диски).
+**Local Translator** — быстрый, полностью автономный и конфиденциальный десктопный переводчик и студийный голосовой диктофон для Windows в стиле легендарного *QTranslate*. Объединяет сверхбыструю локальную нейросеть (**Meta NLLB-200 1.3B INT8** на **CTranslate2** + нативном C++ **SentencePiece**), офлайн **голосовой ввод и живую потоковую диктовку прямо в MS Word** (**Faster-Whisper Large-v3-Turbo** + быстрый CPU-резерв **NVIDIA Parakeet TDT 0.6B v3 ONNX**), 12 настраиваемых голосовых команд форматирования, офлайн-озвучку текста (**TTS**), Тёмную/Светлую темы и локальные LLM / Vision OCR из **LM Studio** или **Ollama** с надёжным контролем VRAM.
 
 ## 📸 Скриншоты
 
@@ -217,19 +220,21 @@ Or run `build_exe.bat`. The output will be generated in `dist/LocalTranslator/Lo
 * Аппаратное ускорение **CTranslate2** через NVIDIA CUDA (RTX / GTX) или оптимизированный CPU INT8.
 * Время отклика: всего **30–80 мс** на современных видеокартах.
 
-### 2. 🎤 Офлайн голосовой ввод с микрофона «как в телефоне» (Faster-Whisper AI, `Ctrl+Shift+M`)
-* **Диктовка и автоперевод в 1 клик**: Захват с любого микрофона через нативный Windows WASAPI (`PyQt6.QtMultimedia` с авто-ресемплингом) — внешние аудиодрайверы не требуются.
-* **Механика смартфона**: Живой потоковый показ распознаваемого текста прямо во время речи, индикатор уровня громкости, **автоматическая остановка при паузе (~1.8 сек тишины)**, фильтр галлюцинаций и мгновенный перевод результата.
-* **3 локальные модели Whisper (загрузка в 1 клик)**: **Large-v3 Turbo** (~809 МБ — максимальная точность и скорость), **Small** (~465 МБ) или **Base** (~145 МБ). Автоматически использует CUDA + cuDNN 9 при наличии или безопасно переключается на быстрый многопоточный **CPU INT8** на любом ноутбуке.
+### 2. 🎤 Голосовой ввод, живая диктовка прямо в MS Word и голосовые команды (`Ctrl+Shift+M` / `Ctrl+Shift+Space`)
+* **Живая потоковая диктовка прямо в открытый документ (`Ctrl+Shift+Space`)**: Плавающая панель HUD (`WS_EX_NOACTIVATE`) не перехватывает фокус у MS Word, браузера или мессенджера. Фразы печатаются на лету прямо в курсор через Win32 Unicode `SendInput` (не затирая буфер обмена), вверху отображается 2-строчная шпаргалка команд, есть режим закрепления `📌 Не закрывать`.
+* **12 настраиваемых голосовых команд форматирования (для 12 языков)**: Управляйте стилями **MS Word** напрямую через COM Automation (или в любом редакторе) по настраиваемому ключевому слову (по умолчанию `Команда`): *новая строка*, *новый абзац*, *заголовок / по центру / подзаголовок* (с авто-Enter после заголовка), *список*, **⚡ короткий список** (автоматически нажимает `Enter` после каждой фразы для быстрого ввода пунктов), *нумерация*, *конец списка*, *по центру*, *жирный* и *отмена*.
+* **Два офлайн-движка распознавания речи**:
+  * **Faster-Whisper AI** (`Large-v3 Turbo`, `Small`, `Base`) с автопоиском и докачкой **NVIDIA cuDNN 9** в 1 клик, изоляцией CUDA 12 и автоматическим переключением CPU ↔ GPU по свободной VRAM.
+  * **NVIDIA Parakeet TDT 0.6B v3 (ONNX INT8)** — сверхбыстрый CPU-движок для ноутбуков и ПК без видеокарты NVIDIA (25 языков с автопунктуацией, без расхода VRAM).
+* **Звуковая волна в стиле Adobe Audition и аудио-комфорт**: Двухслойная волна Peak+RMS, светодиодный VU-метр, 2 отдельные кнопки записи (*автостоп* и *ручной*), DSP-фильтр шума кулера ноутбука (85 Гц), AGC, словарь терминов Hotwords, выбор устройства воспроизведения и **автоприглушение наушников во время записи** (убирает эхо), а также офлайн-озвучка текста **TTS (`🔊`)**.
 
-### 3. 🤖 Локальные LLM: LM Studio, прямой CUDA `llama-server` и Ollama (автопоиск на всех дисках)
-* **Автопоиск перенесённых моделей**: Читает кастомную папку из `~/.lmstudio/settings.json` (`downloadsFolder`), переменную `OLLAMA_MODELS` из окружения и реестра Windows, а также сканирует все диски (`C:`–`Z:`) для моделей NLLB, Whisper, LM Studio и Ollama.
-* **Умный автозапуск и прямой `llama-server`**: Запускает сервер LM Studio или Ollama в фоне, либо напрямую поднимает `.gguf`-модель (с поддержкой `mmproj` для OCR) через CUDA `llama-server` даже без открытого/установленного GUI LM Studio.
-* **Контроль видеопамяти (VRAM)**: Автоматически освобождает кэш ComfyUI (`:8188`/`:8189`), держит строго одну LLM в VRAM, отключает лишние размышления (`LLAMA_ARG_REASONING=off`) и выгружает модели по таймеру простоя.
+### 3. 🤖 Локальные LLM: LM Studio, прямой CUDA `llama-server` и Ollama (автопоиск + защита VRAM)
+* **Автопоиск перенесённых моделей**: Читает кастомную папку из `~/.lmstudio/settings.json` (`downloadsFolder`), переменную `OLLAMA_MODELS` из окружения и реестра Windows, а также сканирует все диски (`C:`–`Z:`) для NLLB, Whisper, Parakeet, LM Studio и Ollama.
+* **Умный автозапуск и прямой `llama-server`**: Запускает сервер LM Studio или Ollama в фоне, либо напрямую поднимает `.gguf`-модель (с поддержкой `mmproj` для OCR) через CUDA `llama-server` даже без открытого GUI LM Studio.
+* **Непробиваемый контроль видеопамяти (VRAM)**: Привязывает `llama-server.exe` к системному **Windows Job Object (`KILL_ON_JOB_CLOSE`)** (исключает процессы-сироты), соблюдает настраиваемый лимит VRAM (`70% / 80% / 90%`) с автоподбором слоёв `-ngl`, показывает живой индикатор **`📊 VRAM X.X/Y ГБ`** в шапке и даёт кнопку **🔥 Глобальной очистки VRAM** в 1 клик (в шапке окна, Настройках и системном трее).
 
-### 3. ⚖️ Сравнение двух моделей Side-by-Side (2 Models)
-* Одновременный параллельный перевод текста в **NLLB 1.3B** и **LM Studio**.
-* Наглядное сравнение формулировок и времени ответа в миллисекундах (`⚡ ms`) с кнопками быстрого копирования.
+### 4. ⚖️ Сравнение двух моделей (2 Models), 2 темы (`☀️ / 🌙`) и Настройки по вкладкам
+* Параллельный перевод в **NLLB 1.3B** и локальной LLM с замером задержки (`⚡ ms`), мгновенное переключение **Тёмной и Светлой тем**, компактное 5-вкладочное окно Настроек и выбор действия при закрытии (`✕`).
 
 ### 4. 📷 Выделение части экрана и распознавание текста (Vision LLM OCR)
 * Инструмент скриншотов с плавным затемнением экрана, поддержкой нескольких мониторов и High-DPI масштабирования Windows.
@@ -271,7 +276,8 @@ Or run `build_exe.bat`. The output will be generated in `dist/LocalTranslator/Lo
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd> | **Раскладка + Перевод** | Меняет раскладку выделенного текста и открывает окно перевода |
 | <kbd>Ctrl</kbd> + <kbd>R</kbd> | **Смена раскладки в UI** | Меняет раскладку текста в поле оригинала (в окне или попапе) |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> | **Скриншот OCR** | Затемняет экран, делает снимок выделенной области, распознает текст через Vision LLM и переводит |
-| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd> | **Голосовой ввод** | Запускает/останавливает офлайн-диктовку с микрофона (Whisper AI) с живым текстом и автопереводом |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd> | **Голосовой ввод (окно)** | Запускает/останавливает офлайн-диктовку (Whisper / Parakeet) в окне переводчика |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> | **Диктовка в документ (HUD)** | Открывает плавающую панель живой диктовки и голосовых команд прямо в MS Word или любое окно |
 | <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | **Перевести** | Запускает перевод в основном окне |
 | <kbd>Esc</kbd> | **Закрыть / Отмена** | Закрывает всплывающее окно или отменяет выделение фрагмента экрана |
 
@@ -300,8 +306,8 @@ Local Translator автоматически определяет и управл
 ## 🚀 Быстрый старт
 
 ### Вариант A: Графический установщик Setup или портативный архив (Рекомендуется)
-1. Скачайте **[LocalTranslator-Setup-v1.4.4.exe](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (установщик для Windows без прав администратора, с выбором любого диска для моделей, ярлыками и деинсталлятором) **или** портативный архив **[LocalTranslator-v1.4.4-windows-x64.zip](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (~228 МБ).
-2. Запустите `LocalTranslator` — встроенный **Мастер настройки (`🪄`)** сам найдёт модели на всех дисках или скачает NLLB 1.3B и модель распознавания речи Whisper в 1 клик.
+1. Скачайте **[LocalTranslator-Setup-v1.5.11.exe](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (установщик для Windows без прав администратора, с выбором любого диска для моделей, ярлыками и деинсталлятором) **или** портативный архив **[LocalTranslator-v1.5.11-windows-x64.zip](https://github.com/SaidAuita/LocalTranslator/releases/latest)** (~129 МБ).
+2. Запустите `LocalTranslator` — встроенный **Мастер настройки (`🪄`)** сам найдёт модели на всех дисках или скачает NLLB 1.3B, модели речи Whisper / Parakeet и NVIDIA cuDNN 9 в 1 клик.
 
 ### Вариант B: Запуск из исходного кода Python
 
@@ -349,21 +355,29 @@ python build_exe.py
 ```
 LocalTranslator/
 ├── app/
-│   ├── config.py              # Менеджер настроек (JSON)
+│   ├── config.py              # Менеджер настроек (JSON) и автопоиск дисков/моделей
 │   ├── languages_data.py      # 202 языка FLORES, адаптивные имена и сортировка
 │   ├── i18n.py                # Локализация на 12 языков и функция tr()
-│   ├── translator_nllb.py     # Локальный движок NLLB 1.3B (CTranslate2 + CUDA/CPU)
-│   ├── translator_lmstudio.py # Клиент LM Studio (текст и Vision OCR)
-│   ├── model_downloader.py    # Загрузчик с HuggingFace с поддержкой докачки и прокси
-│   ├── hotkey_service.py      # Глобальный перехват хоткеев и буфер обмена Windows
+│   ├── theme.py               # Тёмная и Светлая темы (Fusion) + волна Adobe Audition и VU-метр
+│   ├── translator_nllb.py     # Локальный движок NLLB 1.3B (CTranslate2 + нативный SentencePiece)
+│   ├── translator_lmstudio.py # Клиент LM Studio / Ollama (текст и Vision OCR)
+│   ├── local_models.py        # Автопоиск LLM, Job Object, контроль бюджета VRAM и глобальная очистка
+│   ├── speech_recognizer.py   # Faster-Whisper (CUDA/CPU) + Parakeet TDT 0.6B ONNX + DSP/AGC
+│   ├── voice_commands.py      # 12 настраиваемых голосовых команд (включая «Короткий список») + MS Word COM
+│   ├── audio_devices.py       # Windows CoreAudio: громкость вывода и автоприглушение при записи
+│   ├── tts_service.py         # Офлайн-озвучка текста Windows WinRT / SAPI5 через QAudioSink
+│   ├── model_downloader.py    # Загрузчик NLLB, Whisper, Parakeet и cuDNN 9 с докачкой
+│   ├── hotkey_service.py      # Глобальные хоткеи, SendInput Unicode и буфер обмена Windows
 │   ├── ui_snippet.py          # Виджет выделения части экрана (High-DPI OCR)
 │   ├── ui_popup.py            # Всплывающее окно у курсора (HUD)
-│   ├── ui_main.py             # Главное окно (Single, 2 Models, OCR)
+│   ├── ui_voice_hud.py        # Плавающая панель живой диктовки в документ (WS_EX_NOACTIVATE)
+│   ├── ui_main.py             # Главное окно, 5-вкладочные Настройки и Мастер настройки
 │   └── ui_tray.py             # Иконка и меню в трее Windows
+├── installer/                 # Графический однофайловый установщик .NET 8 WinForms
 ├── images/                    # Скриншоты для документации
-├── models/                    # Локальная модель NLLB (~1.38 ГБ, не коммитится)
+├── models/                    # Локальные модели NLLB / Whisper / Parakeet (не коммитятся)
 ├── build_app.spec             # Спецификация PyInstaller
-├── build_exe.py               # Скрипт сборки .EXE
+├── build_exe.py               # Скрипт сборки EXE, Portable ZIP и Setup.exe
 ├── requirements.txt           # Зависимости Python
 ├── config.example.json        # Пример конфигурации
 ├── LICENSE                    # Лицензия MIT

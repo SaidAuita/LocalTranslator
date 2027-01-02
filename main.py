@@ -5,16 +5,20 @@ from PyQt6.QtWidgets import QApplication
 from PyQt6.QtGui import QIcon
 from PyQt6.QtCore import QTimer
 
-from app.config import config, APP_DIR
+from app.config import config, APP_DIR, APP_VERSION
 from app.i18n import tr
 from app.ui_main import MainWindow
 from app.ui_popup import FloatingPopup
+from app.ui_voice_hud import GlobalVoiceHud
 from app.ui_tray import SystemTrayService, create_tray_pixmap
 from app.hotkey_service import HotkeyService
 from app.translator_nllb import nllb_translator
 from app.translator_lmstudio import lmstudio_translator
 from app.speech_recognizer import speech_engine
-from app.local_models import free_all_vram
+from app.voice_commands import execute_tokens_in_external_app
+from app.tts_service import tts_service
+from app.local_models import free_all_vram, cleanup_orphan_llama_servers_on_startup
+from app.theme import apply_global_app_theme, is_dark_mode
 
 
 class ApplicationManager:
@@ -25,8 +29,9 @@ class ApplicationManager:
         # 1. Main Window
         self.main_window = MainWindow()
 
-        # 2. Floating Popup
+        # 2. Floating Popup & Global Voice Dictation HUD
         self.popup = FloatingPopup()
+        self.voice_hud = GlobalVoiceHud()
 
         # 3. Tray Service
         self.tray = SystemTrayService()
@@ -40,6 +45,18 @@ class ApplicationManager:
         self.vram_timer.setInterval(60_000)
         self.vram_timer.timeout.connect(self.check_vram_idle_timeout)
         self.vram_timer.start()
+
+        # Startup sweep for stacked/orphaned llama-server processes on port 1234
+        import threading
+        def _startup_vram_guard():
+            cleaned = cleanup_orphan_llama_servers_on_startup()
+            if cleaned > 0:
+                QTimer.singleShot(200, self.main_window.check_backends_status)
+            elif config.get("vram_timeout_minutes", 15):
+                from app.config import is_port_listening
+                if is_port_listening("127.0.0.1", 1234, 0.1) and lmstudio_translator.last_activity_time == 0.0:
+                    lmstudio_translator.last_activity_time = time.time()
+        threading.Thread(target=_startup_vram_guard, daemon=True, name="StartupVramGuard").start()
 
         self.connect_signals()
 
@@ -61,22 +78,35 @@ class ApplicationManager:
         self.hotkey_service.layout_switch_requested.connect(self.on_hotkey_layout_switch)
         self.hotkey_service.layout_translate_requested.connect(self.on_hotkey_layout_translate)
         self.hotkey_service.voice_requested.connect(self.on_voice_hotkey)
+        self.hotkey_service.global_dictate_requested.connect(self.on_global_dictate_hotkey)
+
+        # Global Voice Dictation HUD -> Execute text & voice formatting commands directly in MS Word / active app
+        self.voice_hud.tokens_ready.connect(self.on_hud_tokens_ready)
+        self.voice_hud.paste_ready.connect(self.hotkey_service.insert_dictated_text)
+        self.voice_hud.need_whisper_download.connect(self.on_voice_hotkey)
+        self.voice_hud.open_commands_settings_requested.connect(self.on_open_commands_settings)
 
         # Popup -> Main Window
         self.popup.open_main_requested.connect(self.on_popup_open_main)
         self.popup.replace_requested.connect(self.hotkey_service.paste_text)
 
-        # Main Window -> Tray & Settings
+        # Main Window -> Tray, Popup, Voice HUD & Settings
         self.main_window.ui_language_changed.connect(self.tray.retranslate)
+        self.main_window.theme_changed.connect(self.on_theme_changed)
         self.main_window.hotkeys_changed.connect(self.on_hotkeys_changed)
-        self.main_window.free_vram_requested.connect(self.on_free_vram)
+        self.main_window.free_vram_requested.connect(lambda: self.on_free_vram(notify=True, global_force=False))
+        self.main_window.global_free_vram_requested.connect(lambda: self.on_free_vram(notify=True, global_force=True))
+        self.main_window.global_dictate_hud_requested.connect(self.on_open_global_dictate_toolbar)
+        self.main_window.exit_app_requested.connect(self.exit_app)
 
         # Tray -> Actions
         self.tray.show_main_requested.connect(self.show_main)
         self.tray.voice_requested.connect(self.on_voice_hotkey)
+        self.tray.global_dictate_requested.connect(self.on_open_global_dictate_toolbar)
         self.tray.ocr_requested.connect(self.main_window.start_screen_ocr)
         self.tray.open_settings_requested.connect(self.main_window.open_settings)
-        self.tray.free_vram_requested.connect(lambda: self.on_free_vram(notify=True))
+        self.tray.free_vram_requested.connect(lambda: self.on_free_vram(notify=True, global_force=False))
+        self.tray.global_free_vram_requested.connect(lambda: self.on_free_vram(notify=True, global_force=True))
         self.tray.clear_cache_requested.connect(self.on_clear_cache)
         self.tray.exit_requested.connect(self.exit_app)
 
@@ -84,7 +114,11 @@ class ApplicationManager:
         timeout_min = int(config.get("vram_timeout_minutes", 15) or 0)
         if timeout_min <= 0:
             return
-        if self.main_window.voice_controller.is_recording or self.main_window.active_workers_count > 0:
+        if (
+            self.main_window.voice_controller.is_recording
+            or self.voice_hud.voice_controller.is_recording
+            or self.main_window.active_workers_count > 0
+        ):
             return
 
         now = time.time()
@@ -106,13 +140,21 @@ class ApplicationManager:
             lmstudio_translator.last_activity_time = 0.0
             speech_engine.last_activity_time = 0.0
 
-    def on_free_vram(self, notify: bool = True):
+    def on_free_vram(self, notify: bool = True, global_force: bool = False) -> str:
         nllb_translator.unload_model()
         speech_engine.unload_model()
-        _, msg = free_all_vram()
+        _, msg = free_all_vram(global_force=global_force)
+        self.main_window.on_vram_cleaned_feedback(msg)
         self.main_window.check_backends_status()
         if notify:
             self.tray.notify("Local Translator", msg)
+        return msg
+
+    def on_theme_changed(self):
+        apply_global_app_theme(is_dark_mode())
+        self.popup.apply_theme()
+        self.voice_hud.apply_theme()
+        self.tray.apply_theme()
 
     def on_clear_cache(self):
         lmstudio_translator.clear_cache()
@@ -127,9 +169,32 @@ class ApplicationManager:
         hk_layout = config.get("hotkey_layout", "<pause>")
         hk_layout_trans = config.get("hotkey_layout_translate", "<ctrl>+<shift>+r")
         hk_voice = config.get("hotkey_voice", "<ctrl>+<shift>+m")
+        hk_gdict = config.get("hotkey_global_dictate", "<ctrl>+<shift>+<space>")
         self.hotkey_service.update_hotkeys(
-            enabled, hk_trans, hk_repl, hk_ocr, hk_layout, hk_layout_trans, hk_voice
+            enabled, hk_trans, hk_repl, hk_ocr, hk_layout, hk_layout_trans, hk_voice, hk_gdict
         )
+        self.tray.retranslate()
+        self.voice_hud.apply_theme()
+
+    def on_open_global_dictate_toolbar(self):
+        """Open the floating non-activating dictation bar ready for MS Word / document work."""
+        if self.voice_hud.isVisible() and not self.voice_hud.voice_controller.is_recording:
+            self.voice_hud.close_hud()
+            return
+        self.voice_hud.show_toolbar_idle()
+
+    def on_open_commands_settings(self):
+        self.main_window.open_settings(initial_tab="commands")
+        self.voice_hud.apply_theme()
+
+    def on_hud_tokens_ready(self, tokens: list, target_hwnd: int):
+        execute_tokens_in_external_app(tokens, int(target_hwnd or 0), self.hotkey_service)
+
+    def on_global_dictate_hotkey(self, target_hwnd=0):
+        if self.main_window.voice_controller.is_recording:
+            self.main_window.voice_controller.stop_recording(cancel=False)
+            return
+        self.voice_hud.toggle_session(int(target_hwnd or 0))
 
     def on_voice_hotkey(self):
         if not self.main_window.isVisible() or self.main_window.isMinimized():
@@ -193,9 +258,17 @@ class ApplicationManager:
             self.main_window.activateWindow()
 
     def exit_app(self):
+        from app.audio_devices import recording_output_muter
+        recording_output_muter.restore()
+        tts_service.stop()
         if self.main_window.voice_controller.is_recording:
             self.main_window.voice_controller.stop_recording(cancel=True)
+        if self.voice_hud.voice_controller.is_recording:
+            self.voice_hud.cancel_session()
+        self.voice_hud._phrase_worker.stop_worker()
+        self.vram_timer.stop()
         self.hotkey_service.stop()
+        self.tray.hide()
         # Cleanly stop any managed background llama-server process
         from app.local_models import _stop_managed_llama_server
         _stop_managed_llama_server()
@@ -264,41 +337,8 @@ def main():
 
     os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "1"
     app = QApplication(sys.argv)
-    app.setApplicationName("Local Translator")
-
-    # Global dark stylesheet for system popups (QMessageBox, QToolTip, QMenu) so light-on-light text never occurs
-    app.setStyleSheet("""
-        QMessageBox {
-            background-color: #16181f;
-            color: #f1f5f9;
-        }
-        QMessageBox QLabel {
-            color: #f1f5f9;
-            font-size: 13px;
-            background: transparent;
-        }
-        QMessageBox QPushButton {
-            background-color: #2563eb;
-            color: #ffffff;
-            border: 1px solid #3b82f6;
-            border-radius: 6px;
-            padding: 6px 18px;
-            min-width: 80px;
-            font-size: 12px;
-            font-weight: 600;
-        }
-        QMessageBox QPushButton:hover {
-            background-color: #1d4ed8;
-        }
-        QToolTip {
-            background-color: #1e293b;
-            color: #f8fafc;
-            border: 1px solid #3b82f6;
-            border-radius: 5px;
-            padding: 5px 8px;
-            font-size: 12px;
-        }
-    """)
+    app.setApplicationName(f"Local Translator v{APP_VERSION}")
+    apply_global_app_theme(is_dark_mode())
 
     icon_candidates = [
         os.path.join(APP_DIR, "images", "icon.ico"),

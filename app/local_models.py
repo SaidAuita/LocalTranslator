@@ -1,5 +1,7 @@
 import os
 import sys
+import gc
+import ctypes
 import shutil
 import subprocess
 import json
@@ -15,6 +17,238 @@ _model_load_lock = threading.Lock()
 _managed_llama_proc: Optional[subprocess.Popen] = None
 _managed_llama_model_id: Optional[str] = None
 _managed_llama_has_vision: bool = False
+_win32_job_handle: Optional[int] = None
+_vram_stats_cache: Tuple[float, Optional[Tuple[int, int, int]]] = (0.0, None)
+
+
+def _ensure_win32_kill_on_close_job() -> Optional[int]:
+    """
+    Create a Windows Job Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000).
+    Any child llama-server.exe assigned to this job is guaranteed by the Windows kernel
+    to terminate immediately when LocalTranslator exits, crashes, or is force-killed!
+    """
+    global _win32_job_handle
+    if sys.platform != "win32":
+        return None
+    if _win32_job_handle:
+        return _win32_job_handle
+    try:
+        from ctypes import wintypes
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = ctypes.c_void_p
+        k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        if not ok:
+            return None
+        _win32_job_handle = int(job)
+        return _win32_job_handle
+    except Exception as e:
+        print(f"[VRAM JobObject] Warning: {e}")
+        return None
+
+
+def _bind_proc_to_job_object(proc: subprocess.Popen) -> bool:
+    """Attach a spawned subprocess to our kill-on-close Win32 Job Object."""
+    if sys.platform != "win32" or proc is None:
+        return False
+    job = _ensure_win32_kill_on_close_job()
+    proc_handle = getattr(proc, "_handle", None)
+    if not job or not proc_handle:
+        return False
+    try:
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        return bool(k32.AssignProcessToJobObject(ctypes.c_void_p(job), ctypes.c_void_p(int(proc_handle))))
+    except Exception as e:
+        print(f"[VRAM JobObject] Assign warning: {e}")
+        return False
+
+
+def get_gpu_vram_stats_mb(max_age_sec: float = 1.5) -> Optional[Tuple[int, int, int]]:
+    """
+    Query NVIDIA GPU VRAM usage in MB: returns (used_mb, free_mb, total_mb) or None if no NVIDIA GPU.
+    Cached briefly via max_age_sec so UI polling is instantaneous.
+    """
+    global _vram_stats_cache
+    now = time.time()
+    if max_age_sec > 0 and _vram_stats_cache[1] is not None and (now - _vram_stats_cache[0]) <= max_age_sec:
+        return _vram_stats_cache[1]
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.free,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=1.5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            first_line = res.stdout.strip().splitlines()[0]
+            parts = [p.strip() for p in first_line.split(",")]
+            if len(parts) >= 3:
+                stats = (int(float(parts[0])), int(float(parts[1])), int(float(parts[2])))
+                _vram_stats_cache = (now, stats)
+                return stats
+    except Exception:
+        pass
+    return None
+
+
+def terminate_llama_server_processes(all_system: bool = False) -> int:
+    """
+    Find and terminate background llama-server.exe processes (including orphans from prior runs!).
+    - all_system=False: kills llama-server.exe running on port 1234 or from .lmstudio\\extensions\\backends.
+    - all_system=True: global force cleanup — kills ALL llama-server.exe and Ollama GPU runner processes!
+    Returns count of terminated processes.
+    """
+    killed_count = 0
+    my_pid = os.getpid()
+    try:
+        import psutil
+        targets = []
+        for p in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
+            try:
+                pid = p.info.get("pid")
+                if not pid or pid == my_pid:
+                    continue
+                pname = (p.info.get("name") or "").lower()
+                exe = (p.info.get("exe") or "").lower()
+                cmdline_list = p.info.get("cmdline") or []
+                cmd_str = " ".join(cmdline_list).lower()
+
+                is_llama = pname in ("llama-server.exe", "llama-server")
+                if is_llama:
+                    if all_system or "1234" in cmd_str or ".lmstudio" in exe or "extensions\\backends" in exe:
+                        targets.append(p)
+                        continue
+
+                if all_system:
+                    # Also catch Ollama GPU runner children holding VRAM
+                    if pname in ("ollama_llama_server.exe", "ollama_llama_server"):
+                        targets.append(p)
+                    elif pname in ("ollama.exe", "ollama") and "runner" in cmd_str:
+                        targets.append(p)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+        for p in targets:
+            try:
+                p.terminate()
+                killed_count += 1
+            except Exception:
+                pass
+
+        if targets:
+            _, alive = psutil.wait_procs(targets, timeout=2.0)
+            for p in alive:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+    except Exception as e:
+        print(f"[VRAM Cleanup] psutil scan warning: {e}")
+
+    if all_system and sys.platform == "win32":
+        # Belt-and-suspenders fallback via taskkill in case psutil missed any llama-server.exe
+        for img in ("llama-server.exe", "ollama_llama_server.exe"):
+            try:
+                r = subprocess.run(
+                    ["taskkill", "/F", "/IM", img],
+                    capture_output=True,
+                    timeout=3,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                if r.returncode == 0 and killed_count == 0:
+                    killed_count += 1
+            except Exception:
+                pass
+
+    # Wait briefly for Windows TCP stack to release port 1234
+    if killed_count > 0:
+        for _ in range(15):
+            if not is_port_listening("127.0.0.1", 1234, timeout=0.06):
+                break
+            time.sleep(0.08)
+
+    return killed_count
+
+
+def cleanup_orphan_llama_servers_on_startup() -> int:
+    """
+    Detect stacked duplicate or oversized orphaned llama-server.exe processes on port 1234 at startup
+    (caused by Windows SO_REUSEADDR port stacking from abnormal exits) and clean them automatically.
+    """
+    try:
+        import psutil
+        port_1234_procs = []
+        vram = get_gpu_vram_stats_mb(max_age_sec=0.0)
+        vram_overloaded = bool(vram and vram[2] > 0 and (vram[0] / vram[2]) >= 0.88)
+
+        for p in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
+            try:
+                pname = (p.info.get("name") or "").lower()
+                if pname not in ("llama-server.exe", "llama-server"):
+                    continue
+                cmd_str = " ".join(p.info.get("cmdline") or []).lower()
+                exe = (p.info.get("exe") or "").lower()
+                if "1234" in cmd_str or ".lmstudio" in exe:
+                    port_1234_procs.append(p)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+        # If 2+ llama-server processes are stacked on port 1234, or VRAM is >=88% choked by an orphan:
+        if len(port_1234_procs) > 1 or (len(port_1234_procs) == 1 and vram_overloaded):
+            print(f"[VRAM Guard] Обнаружено зависших процессов llama-server ({len(port_1234_procs)} шт.) — автоочистка...")
+            return terminate_llama_server_processes(all_system=False)
+    except Exception:
+        pass
+    return 0
 
 
 def _read_windows_env_var(name: str) -> str:
@@ -552,6 +786,16 @@ def pick_best_local_model(
                 return m
 
     # 2. Score models for fast, accurate translation (prefer 2B-12B models that load fast and fit comfortably in VRAM)
+    vram_stats = get_gpu_vram_stats_mb(max_age_sec=5.0)
+    max_pct = int(config.get("llm_max_vram_pct", 80) or 0)
+    safe_vram_bytes = 0
+    hard_vram_bytes = 0
+    if vram_stats and vram_stats[2] > 0:
+        total_mb = vram_stats[2]
+        eff_pct = (max_pct / 100.0) if max_pct > 0 else 0.85
+        safe_vram_bytes = int(max(1200, total_mb * eff_pct - 1400) * 1024 * 1024)
+        hard_vram_bytes = int(max(1500, total_mb * 0.88) * 1024 * 1024)
+
     def _score(m: Dict[str, Any]) -> Tuple[int, int]:
         mid = m["id"].lower()
         b = m.get("backend", "")
@@ -570,10 +814,17 @@ def pick_best_local_model(
         if any(k in mid for k in ("gemma-4-e2b", "qwen3-4b-instruct-2507", "gemma-4-e4b", "gemma4:latest", "qwen3.5-4b", "qwen3:4b", "qwen3:8b", "gemma-4-12b", "qwen3-vl:4b", "qwen3-vl-8b")):
             score += 40
         sz = m.get("size_bytes", 0)
-        if 1_500_000_000 <= sz <= 10_000_000_000:
+        if safe_vram_bytes > 0 and sz > 0:
+            if sz <= safe_vram_bytes:
+                score += 30
+            elif sz > hard_vram_bytes:
+                score -= 120  # Never auto-pick gigantic 27B/70B Q8 models that exceed GPU VRAM!
+            else:
+                score -= 35
+        elif 1_500_000_000 <= sz <= 10_000_000_000:
             score += 20
         elif sz > 16_000_000_000:
-            score -= 15  # 27B-30B models are slower for instant translation
+            score -= 40
         return (score, -sz)
 
     usable.sort(key=_score, reverse=True)
@@ -633,8 +884,8 @@ def get_active_lms_model() -> Optional[str]:
     return None
 
 
-def _stop_managed_llama_server():
-    """Stop our background llama-server.exe process if running."""
+def _stop_managed_llama_server(kill_port_orphans: bool = True):
+    """Stop our background llama-server.exe process AND any orphaned port-1234 llama-server instances."""
     global _managed_llama_proc, _managed_llama_model_id, _managed_llama_has_vision
     if _managed_llama_proc is not None:
         try:
@@ -650,11 +901,62 @@ def _stop_managed_llama_server():
     _managed_llama_model_id = None
     _managed_llama_has_vision = False
 
+    if kill_port_orphans and not find_lmstudio_app_exe():
+        terminate_llama_server_processes(all_system=False)
+
+
+def _compute_safe_llama_ngl_and_ctx(model_info: Dict[str, Any], wants_vision: bool) -> Tuple[int, int]:
+    """
+    Calculate safe GPU layers (-ngl) and context size (-c) so llama-server NEVER chokes GPU VRAM.
+    Respects config['llm_max_vram_pct'] (default 80%).
+    """
+    ctx_size = 4096 if wants_vision else 2048
+    max_pct = int(config.get("llm_max_vram_pct", 80) or 0)
+    sz_bytes = int(model_info.get("size_bytes", 0) or 0)
+    if max_pct <= 0 or sz_bytes <= 0:
+        return 99, ctx_size
+
+    # Query fresh (uncached) VRAM right after terminating any previous servers
+    stats = get_gpu_vram_stats_mb(max_age_sec=0.0)
+    if not stats or stats[2] <= 0:
+        return 99, ctx_size
+
+    used_mb, free_mb, total_mb = stats
+    sz_mb = sz_bytes / (1024.0 * 1024.0)
+    kv_overhead_mb = 1300.0 if wants_vision else 750.0
+    cap_total_mb = total_mb * (max_pct / 100.0)
+    budget_mb = min(float(free_mb), max(0.0, cap_total_mb - float(used_mb))) - kv_overhead_mb
+
+    if sz_mb <= budget_mb:
+        return 99, ctx_size
+
+    if budget_mb <= 350.0:
+        return 0, ctx_size
+
+    # Proportional partial GPU offload so VRAM stays strictly within budget!
+    fit_ratio = max(0.0, min(0.95, budget_mb / max(sz_mb, 1.0)))
+    name_low = model_info.get("id", "").lower()
+    if any(k in name_low for k in ("70b", "72b")):
+        est_layers = 80
+    elif any(k in name_low for k in ("27b", "30b", "32b", "34b")):
+        est_layers = 64
+    elif any(k in name_low for k in ("12b", "13b", "14b")):
+        est_layers = 48
+    else:
+        est_layers = 36
+    safe_ngl = max(1, min(est_layers - 1, int(est_layers * fit_ratio)))
+    print(
+        f"[VRAM Guard] Модель {sz_mb:.0f} МБ превышает бюджет VRAM ({budget_mb:.0f} МБ при лимите {max_pct}%). "
+        f"Частичная выгрузка на GPU: -ngl {safe_ngl}/{est_layers}."
+    )
+    return safe_ngl, ctx_size
+
 
 def start_direct_llama_server(model_info: Dict[str, Any]) -> Tuple[bool, str]:
     """
     Launch GGUF model directly via llama-server.exe on port 1234!
-    Works even when LM Studio desktop app was uninstalled/moved and models are on another drive.
+    Enforces strictly 1 llama-server instance on port 1234, attaches a Win32 kill-on-close Job Object,
+    and respects the configured GPU VRAM percentage limit.
     """
     global _managed_llama_proc, _managed_llama_model_id, _managed_llama_has_vision
 
@@ -675,17 +977,23 @@ def start_direct_llama_server(model_info: Dict[str, Any]) -> Tuple[bool, str]:
     ):
         return True, f"Модель '{model_info['name']}' активна."
 
-    # Enforce strictly 1 model in VRAM
-    _stop_managed_llama_server()
-    free_comfyui_vram()
+    # Enforce strictly 1 model in VRAM: kill managed proc AND any orphaned llama-server.exe on port 1234!
+    _stop_managed_llama_server(kill_port_orphans=False)
+    killed_prev = terminate_llama_server_processes(all_system=False)
+    freed_comfy = free_comfyui_vram()
+    if killed_prev > 0 or freed_comfy:
+        time.sleep(0.35)  # Allow WDDM GPU driver to update free VRAM stats before calculating -ngl
+
+    safe_ngl, ctx_size = _compute_safe_llama_ngl_and_ctx(model_info, wants_vision)
 
     cmd = [
         llama_exe,
         "-m", gguf_path,
         "--host", "127.0.0.1",
         "--port", "1234",
-        "-ngl", "99",
-        "-c", "4096",
+        "-ngl", str(safe_ngl),
+        "-c", str(ctx_size),
+        "--parallel", "1",
     ]
     if wants_vision:
         cmd.extend(["--mmproj", mmproj_path])
@@ -703,6 +1011,7 @@ def start_direct_llama_server(model_info: Dict[str, Any]) -> Tuple[bool, str]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        _bind_proc_to_job_object(_managed_llama_proc)
         _managed_llama_model_id = model_info["id"]
         _managed_llama_has_vision = wants_vision
 
@@ -710,14 +1019,15 @@ def start_direct_llama_server(model_info: Dict[str, Any]) -> Tuple[bool, str]:
         for _ in range(140):
             if _managed_llama_proc.poll() is not None:
                 code = _managed_llama_proc.returncode
-                _stop_managed_llama_server()
+                _stop_managed_llama_server(kill_port_orphans=False)
                 return False, f"llama-server завершился с кодом {code} (проверьте свободную память VRAM)."
             if is_port_listening("127.0.0.1", 1234, timeout=0.15):
                 try:
                     req = urllib.request.Request("http://127.0.0.1:1234/health")
                     with urllib.request.urlopen(req, timeout=0.8) as resp:
                         if resp.status == 200:
-                            return True, f"Модель '{model_info['name']}' запущена через CUDA llama-server."
+                            ngl_note = "" if safe_ngl >= 99 else f" [-ngl {safe_ngl}]"
+                            return True, f"Модель '{model_info['name']}' запущена{ngl_note}."
                 except urllib.error.HTTPError as he:
                     # 503 means still loading weights into VRAM
                     if he.code != 503:
@@ -728,7 +1038,7 @@ def start_direct_llama_server(model_info: Dict[str, Any]) -> Tuple[bool, str]:
 
         return is_port_listening("127.0.0.1", 1234, timeout=0.2), "Сервер llama-server запущен."
     except Exception as e:
-        _stop_managed_llama_server()
+        _stop_managed_llama_server(kill_port_orphans=False)
         return False, f"Ошибка запуска llama-server: {e}"
 
 
@@ -911,19 +1221,29 @@ def _ensure_single_ollama_model(target_model: str):
         pass
 
 
-def free_all_vram() -> Tuple[bool, str]:
-    """Free VRAM across managed llama-server, LM Studio, Ollama, and ComfyUI."""
+def free_all_vram(global_force: bool = False) -> Tuple[bool, str]:
+    """
+    Free GPU VRAM:
+    - global_force=False: unloads managed/port-1234 llama-server, LM Studio models, active Ollama models, and ComfyUI cache.
+    - global_force=True: forceful system-wide AI VRAM purge — kills ALL llama-server.exe instances (including orphans on any port),
+      all Ollama GPU runner processes, LM Studio loaded models, and ComfyUI VRAM cache, reporting exact GB freed!
+    """
+    before = get_gpu_vram_stats_mb(max_age_sec=0.0)
     details = []
 
-    if _managed_llama_proc is not None:
-        _stop_managed_llama_server()
-        details.append("llama-server выгружен")
+    was_managed = _managed_llama_proc is not None
+    _stop_managed_llama_server(kill_port_orphans=False)
+    killed_procs = terminate_llama_server_processes(all_system=global_force)
+    if was_managed or killed_procs > 0:
+        cnt_txt = f" ({killed_procs} проц.)" if killed_procs > 0 else ""
+        details.append(f"llama-server завершён{cnt_txt}")
 
     lms_bin = find_lms_cli()
-    if lms_bin and find_lmstudio_app_exe():
+    if lms_bin and (find_lmstudio_app_exe() or global_force):
         try:
-            subprocess.run([lms_bin, "unload", "--all"], capture_output=True, timeout=6, creationflags=CREATE_NO_WINDOW)
-            details.append("LM Studio очищена")
+            r = subprocess.run([lms_bin, "unload", "--all"], capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW)
+            if r.returncode == 0:
+                details.append("LM Studio очищена")
         except Exception:
             pass
 
@@ -948,9 +1268,27 @@ def free_all_vram() -> Tuple[bool, str]:
             pass
 
     if free_comfyui_vram():
-        details.append("ComfyUI кэш очищен")
+        details.append("ComfyUI очищен")
 
-    msg = ", ".join(details) if details else "Видеопамять (VRAM) свободна."
+    gc.collect()
+    if details or global_force:
+        time.sleep(0.55)
+
+    after = get_gpu_vram_stats_mb(max_age_sec=0.0)
+    prefix = "🔥 Глобальная очистка VRAM" if global_force else "🧹 Очистка VRAM"
+    if before and after and after[2] > 0:
+        freed_mb = max(0, before[0] - after[0])
+        used_gb = after[0] / 1024.0
+        tot_gb = after[2] / 1024.0
+        if freed_mb >= 100:
+            freed_str = f"освобождено {freed_mb / 1024.0:.2f} ГБ"
+        elif details:
+            freed_str = ", ".join(details)
+        else:
+            freed_str = "зависших LLM-процессов нет"
+        return True, f"{prefix}: {freed_str} • Занято {used_gb:.1f} / {tot_gb:.1f} ГБ"
+
+    msg = f"{prefix}: " + (", ".join(details) if details else "видеопамять свободна.")
     return True, msg
 
 

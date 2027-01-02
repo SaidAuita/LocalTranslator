@@ -5,7 +5,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <AssemblyName>LocalTranslator-Setup-v1.4.4</AssemblyName>
+    <AssemblyName>LocalTranslator-Setup-v1.5.11</AssemblyName>
     <ApplicationIcon>..\images\icon.ico</ApplicationIcon>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>false</SelfContained>

@@ -85,10 +85,12 @@ def main():
         safe_remove_junction_or_dir(build_dir)
     safe_remove_junction_or_dir(dist_dir)
 
-    # 2. Run PyInstaller
+    # 2. Run PyInstaller into staging distpath so an open Explorer window in dist/LocalTranslator never causes WinError 32!
     print("[2/3] Сборка автономного приложения PyInstaller...")
+    stage_dist_root = os.path.join(base_dir, "build", "stage_dist")
+    shutil.rmtree(stage_dist_root, ignore_errors=True)
     spec_file = os.path.join(base_dir, "build_app.spec")
-    cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm"]
+    cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--distpath", stage_dist_root]
     if not local_only and not portable_only:
         cmd.append("--clean")
     cmd.append(spec_file)
@@ -96,6 +98,18 @@ def main():
     if ret != 0:
         print(f"\n[ОШИБКА] Сборка PyInstaller завершилась с кодом: {ret}")
         sys.exit(ret)
+
+    staged_app_dir = os.path.join(stage_dist_root, "LocalTranslator")
+    os.makedirs(dist_dir, exist_ok=True)
+    for item in os.listdir(staged_app_dir):
+        s_item = os.path.join(staged_app_dir, item)
+        d_item = os.path.join(dist_dir, item)
+        if os.path.isdir(s_item):
+            shutil.rmtree(d_item, ignore_errors=True)
+            shutil.copytree(s_item, d_item, dirs_exist_ok=True)
+        else:
+            shutil.copy2(s_item, d_item)
+    shutil.rmtree(stage_dist_root, ignore_errors=True)
 
     # 3. Copy resources
     print("[3/3] Копирование графических ресурсов...")

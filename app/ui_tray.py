@@ -1,7 +1,10 @@
 from PyQt6.QtWidgets import QSystemTrayIcon, QMenu
 from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont
 from PyQt6.QtCore import pyqtSignal
+from app.config import config, APP_VERSION
 from app.i18n import tr
+from app.hotkey_service import pynput_to_qt
+from app.theme import get_tray_menu_qss, is_dark_mode
 
 
 def create_tray_pixmap() -> QPixmap:
@@ -30,39 +33,28 @@ class SystemTrayService(QSystemTrayIcon):
     open_settings_requested = pyqtSignal()
     ocr_requested = pyqtSignal()
     voice_requested = pyqtSignal()
+    global_dictate_requested = pyqtSignal()
     free_vram_requested = pyqtSignal()
+    global_free_vram_requested = pyqtSignal()
     clear_cache_requested = pyqtSignal()
     exit_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setIcon(QIcon(create_tray_pixmap()))
-        self.setToolTip("Local Translator • Offline AI, Voice & OCR")
+        self.setToolTip(f"Local Translator v{APP_VERSION} • Offline AI, Voice & OCR")
 
         self.menu = QMenu()
-        self.menu.setStyleSheet("""
-            QMenu {
-                background-color: #1e212b;
-                color: #e2e8f0;
-                border: 1px solid #333a4d;
-                border-radius: 8px;
-                padding: 6px;
-            }
-            QMenu::item {
-                padding: 6px 20px;
-                border-radius: 4px;
-            }
-            QMenu::item:selected {
-                background-color: #2563eb;
-                color: #ffffff;
-            }
-        """)
+        self.apply_theme()
 
         self.open_action = self.menu.addAction("")
         self.open_action.triggered.connect(self.show_main_requested.emit)
 
         self.voice_action = self.menu.addAction("")
         self.voice_action.triggered.connect(self.voice_requested.emit)
+
+        self.global_dictate_action = self.menu.addAction("")
+        self.global_dictate_action.triggered.connect(self.global_dictate_requested.emit)
 
         self.ocr_action = self.menu.addAction("")
         self.ocr_action.triggered.connect(self.ocr_requested.emit)
@@ -74,6 +66,9 @@ class SystemTrayService(QSystemTrayIcon):
 
         self.free_vram_action = self.menu.addAction("")
         self.free_vram_action.triggered.connect(self.free_vram_requested.emit)
+
+        self.global_vram_action = self.menu.addAction("")
+        self.global_vram_action.triggered.connect(self.global_free_vram_requested.emit)
 
         self.clear_action = self.menu.addAction("")
         self.clear_action.triggered.connect(self.clear_cache_requested.emit)
@@ -87,12 +82,22 @@ class SystemTrayService(QSystemTrayIcon):
         self.activated.connect(self.on_activated)
         self.retranslate()
 
+    def apply_theme(self):
+        self.menu.setStyleSheet(get_tray_menu_qss(is_dark_mode()))
+
     def retranslate(self):
-        self.open_action.setText(f"🌐 {tr('tray_open')}")
-        self.voice_action.setText(f"🎤 {tr('tray_voice')}")
-        self.ocr_action.setText(f"📷 {tr('tray_ocr')}")
+        hk_on = bool(config.get("hotkeys_enabled", True))
+        hk_voice = f"\t{pynput_to_qt(config.get('hotkey_voice', '<ctrl>+<shift>+m'))}" if hk_on else ""
+        hk_gdict = f"\t{pynput_to_qt(config.get('hotkey_global_dictate', '<ctrl>+<shift>+<space>'))}" if hk_on else ""
+        hk_ocr = f"\t{pynput_to_qt(config.get('hotkey_ocr', '<ctrl>+<shift>+s'))}" if hk_on else ""
+
+        self.open_action.setText(f"🌐 {tr('tray_open')} (v{APP_VERSION})")
+        self.voice_action.setText(f"🎤 {tr('tray_voice')}{hk_voice}")
+        self.global_dictate_action.setText(f"🎙 {tr('tray_global_dictate')}{hk_gdict}")
+        self.ocr_action.setText(f"📷 {tr('tray_ocr')}{hk_ocr}")
         self.settings_action.setText(f"⚙ {tr('tray_settings')}")
         self.free_vram_action.setText(f"🧹 {tr('tray_free_vram')}")
+        self.global_vram_action.setText(f"🔥 {tr('tray_global_free_vram')}")
         self.clear_action.setText(f"🗂 {tr('tray_clear_cache')}")
         self.exit_action.setText(f"❌ {tr('tray_exit')}")
 

@@ -55,6 +55,8 @@ WHISPER_CATALOG: Dict[str, Dict[str, Any]] = {
         "repo_id": "Systran/faster-whisper-base",
         "folder": "faster-whisper-base",
         "title": "Whisper Base (~145 MB)",
+        "engine_type": "whisper",
+        "marker_file": "model.bin",
         "min_bin_bytes": 120_000_000,
         "files": [
             "config.json",
@@ -63,18 +65,34 @@ WHISPER_CATALOG: Dict[str, Dict[str, Any]] = {
             "model.bin",
         ],
     },
+    "parakeet_v3": {
+        "repo_id": "istupakov/parakeet-tdt-0.6b-v3-onnx",
+        "folder": "parakeet-tdt-0.6b-v3-onnx",
+        "title": "NVIDIA Parakeet TDT 0.6B v3 INT8 (~630 MB)",
+        "engine_type": "parakeet_onnx",
+        "marker_file": "encoder-model.int8.onnx",
+        "min_bin_bytes": 580_000_000,
+        "files": [
+            "config.json",
+            "vocab.txt",
+            "nemo128.onnx",
+            "decoder_joint-model.int8.onnx",
+            "encoder-model.int8.onnx",
+        ],
+    },
 }
 
 
 def resolve_whisper_model_dir(size_key: Optional[str] = None) -> str:
-    """Resolve local directory for Faster-Whisper model, auto-discovering across all drives."""
+    """Resolve local directory for speech recognition model (Whisper or Parakeet ONNX) across all drives."""
     key = size_key or config.get("stt_model_size", "turbo")
     if key not in WHISPER_CATALOG:
         key = "turbo"
     spec = WHISPER_CATALOG[key]
     folder = spec["folder"]
+    marker = spec.get("marker_file", "model.bin")
 
-    found = find_existing_model_folder(folder, "model.bin")
+    found = find_existing_model_folder(folder, marker)
     if found:
         return found
 
@@ -82,7 +100,7 @@ def resolve_whisper_model_dir(size_key: Optional[str] = None) -> str:
 
 
 def is_whisper_model_complete(size_key: Optional[str] = None) -> bool:
-    """Check if the selected Faster-Whisper model is completely downloaded on disk."""
+    """Check if the selected speech model (Whisper or Parakeet ONNX) is completely downloaded on disk."""
     key = size_key or config.get("stt_model_size", "turbo")
     if key not in WHISPER_CATALOG:
         key = "turbo"
@@ -94,8 +112,9 @@ def is_whisper_model_complete(size_key: Optional[str] = None) -> bool:
         p = os.path.join(target_dir, f)
         if not os.path.isfile(p) or os.path.getsize(p) == 0:
             return False
-    model_bin = os.path.join(target_dir, "model.bin")
-    return os.path.getsize(model_bin) >= spec["min_bin_bytes"]
+    marker = spec.get("marker_file", "model.bin")
+    main_bin = os.path.join(target_dir, marker)
+    return os.path.isfile(main_bin) and os.path.getsize(main_bin) >= spec["min_bin_bytes"]
 
 
 class ModelDownloader:
@@ -111,12 +130,14 @@ class ModelDownloader:
         repo_id: str = REPO_ID,
         files_list: Optional[List[str]] = None,
         min_model_bin_bytes: int = 1_000_000_000,
+        marker_file: str = "model.bin",
     ):
         self._explicit_target = target_dir
         self.repo_id = repo_id
         self.base_url = f"https://huggingface.co/{repo_id}/resolve/main"
         self.files_list = files_list or list(MODEL_FILES)
         self.min_model_bin_bytes = min_model_bin_bytes
+        self.marker_file = marker_file
         self.proxy = proxy if proxy is not None else config.get("proxy", "")
         self.is_cancelled = False
 
@@ -143,6 +164,7 @@ class ModelDownloader:
             repo_id=spec["repo_id"],
             files_list=spec["files"],
             min_model_bin_bytes=spec["min_bin_bytes"],
+            marker_file=spec.get("marker_file", "model.bin"),
         )
 
     def get_proxies(self) -> Optional[dict]:
@@ -165,8 +187,8 @@ class ModelDownloader:
             path = os.path.join(tdir, f)
             if not os.path.exists(path) or os.path.getsize(path) == 0:
                 return False
-        model_bin = os.path.join(tdir, "model.bin")
-        if os.path.exists(model_bin) and os.path.getsize(model_bin) < self.min_model_bin_bytes:
+        main_bin = os.path.join(tdir, self.marker_file)
+        if os.path.exists(main_bin) and os.path.getsize(main_bin) < self.min_model_bin_bytes:
             return False
         return True
 
@@ -287,3 +309,168 @@ class ModelDownloader:
             if not self.download_file(f, progress_callback):
                 return False
         return self.is_model_complete()
+
+
+def resolve_cudnn9_dir() -> str:
+    """Return local folder for standalone NVIDIA cuDNN 9 DLLs inside models root."""
+    found = find_existing_model_folder("cudnn9", "cudnn_ops64_9.dll")
+    if found:
+        return os.path.realpath(found)
+    return os.path.join(get_effective_models_root(), "cudnn9")
+
+
+def is_cudnn9_downloaded() -> bool:
+    """Check if standalone cuDNN 9 runtime DLLs exist inside models/cudnn9."""
+    tdir = resolve_cudnn9_dir()
+    return (
+        os.path.isdir(tdir)
+        and os.path.isfile(os.path.join(tdir, "cudnn_ops64_9.dll"))
+        and os.path.isfile(os.path.join(tdir, "cudnn_cnn64_9.dll"))
+    )
+
+
+class Cudnn9Downloader:
+    """
+    One-click downloader & extractor for official NVIDIA cuDNN 9 runtime (nvidia-cudnn-cu12 on PyPI).
+    Enables Whisper CUDA GPU acceleration on laptops/PCs that have an NVIDIA GPU driver
+    without requiring manual installation of NVIDIA CUDA / cuDNN Developer Toolkits.
+    """
+
+    # Pin to cuDNN 9.7.1.26 (CUDA 12 ABI compatible with CTranslate2 4.x; avoids cuDNN 9.20+ CUDA 13 ABI split)
+    PYPI_JSON_URL = "https://pypi.org/pypi/nvidia-cudnn-cu12/9.7.1.26/json"
+
+    def __init__(self, proxy: Optional[str] = None):
+        self.proxy = proxy if proxy is not None else config.get("proxy", "")
+        self.is_cancelled = False
+        self.target_dir = os.path.join(get_effective_models_root(), "cudnn9")
+
+    def cancel(self):
+        self.is_cancelled = True
+
+    def _get_proxies(self) -> Optional[dict]:
+        if self.proxy:
+            try:
+                parsed = urllib.parse.urlparse(self.proxy)
+                host = parsed.hostname or "127.0.0.1"
+                port = parsed.port or 10808
+                if is_port_listening(host, port, timeout=0.15):
+                    return {"http": self.proxy, "https": self.proxy}
+            except Exception:
+                pass
+        return None
+
+    def _request(self, method: str, url: str, **kwargs) -> requests.Response:
+        proxies = self._get_proxies()
+        if proxies:
+            try:
+                return requests.request(method, url, proxies=proxies, **kwargs)
+            except Exception:
+                pass
+        return requests.request(method, url, proxies=None, **kwargs)
+
+    def download_all(
+        self,
+        progress_callback: Optional[Callable[[int, int, float, float, str], None]] = None,
+    ) -> bool:
+        import zipfile
+        self.is_cancelled = False
+        os.makedirs(self.target_dir, exist_ok=True)
+
+        if is_cudnn9_downloaded():
+            return True
+
+        if progress_callback:
+            progress_callback(0, 100, 0.0, 0.0, "Поиск пакета NVIDIA cuDNN 9 на PyPI...")
+
+        meta = self._request("GET", self.PYPI_JSON_URL, timeout=15).json()
+        whl_url = ""
+        whl_size = 0
+        whl_name = "nvidia_cudnn_cu12.whl"
+        for u in meta.get("urls", []):
+            fname = u.get("filename", "")
+            if "win_amd64" in fname and fname.endswith(".whl"):
+                whl_url = u.get("url", "")
+                whl_size = int(u.get("size", 0) or 0)
+                whl_name = fname
+                break
+
+        if not whl_url:
+            raise RuntimeError("Не удалось найти пакет nvidia-cudnn-cu12 (win_amd64) на PyPI.")
+
+        part_path = os.path.join(self.target_dir, f"_{whl_name}.part")
+        existing = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+        headers = {}
+        if 0 < existing < whl_size:
+            headers["Range"] = f"bytes={existing}-"
+            mode = "ab"
+            downloaded = existing
+        elif whl_size > 0 and existing >= whl_size:
+            mode = None
+            downloaded = existing
+        else:
+            mode = "wb"
+            downloaded = 0
+
+        if mode is not None:
+            resp = self._request("GET", whl_url, headers=headers, stream=True, timeout=30, allow_redirects=True)
+            if resp.status_code == 200 and mode == "ab":
+                mode = "wb"
+                downloaded = 0
+            resp.raise_for_status()
+            clen = int(resp.headers.get("content-length", 0) or 0)
+            total_bytes = (downloaded + clen) if mode == "ab" else (clen or whl_size)
+
+            start_t = time.time()
+            last_ui = 0.0
+            since_start = 0
+
+            with open(part_path, mode) as fp:
+                for chunk in resp.iter_content(chunk_size=1024 * 512):
+                    if self.is_cancelled:
+                        return False
+                    if chunk:
+                        fp.write(chunk)
+                        downloaded += len(chunk)
+                        since_start += len(chunk)
+                        now = time.time()
+                        el = now - start_t
+                        if el > 0.25 and (now - last_ui) >= 0.15:
+                            last_ui = now
+                            spd = (since_start / (1024 * 1024)) / el
+                            rem = max(0, total_bytes - downloaded)
+                            eta = (rem / (spd * 1024 * 1024)) if spd > 0 else 0
+                            if progress_callback:
+                                progress_callback(downloaded, total_bytes, spd, eta, "Загрузка библиотек NVIDIA cuDNN 9...")
+
+        if self.is_cancelled:
+            return False
+
+        if progress_callback:
+            progress_callback(whl_size or 100, whl_size or 100, 0.0, 0.0, "Распаковка DLL ускорения GPU (cuDNN 9)...")
+
+        extracted = 0
+        with zipfile.ZipFile(part_path, "r") as zf:
+            for member in zf.namelist():
+                low = member.lower()
+                if low.endswith(".dll") and "/bin/cudnn" in low.replace("\\", "/"):
+                    base_dll = os.path.basename(member)
+                    dest_dll = os.path.join(self.target_dir, base_dll)
+                    with zf.open(member) as src_f, open(dest_dll, "wb") as dst_f:
+                        while True:
+                            if self.is_cancelled:
+                                return False
+                            buf = src_f.read(1024 * 1024)
+                            if not buf:
+                                break
+                            dst_f.write(buf)
+                    extracted += 1
+
+        try:
+            os.remove(part_path)
+        except Exception:
+            pass
+
+        if extracted > 0 and os.path.isfile(os.path.join(self.target_dir, "cudnn_ops64_9.dll")):
+            config.set("cudnn_dll_dir", self.target_dir)
+            return True
+        raise RuntimeError("В архиве nvidia-cudnn-cu12 не найдены файлы cudnn_ops64_9.dll.")
